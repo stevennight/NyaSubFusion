@@ -248,9 +248,11 @@ SYSTEM = """你是逐字转写员。把音频里说出来的每一句话按原�
 没有人说话就输出 {"language": "", "segments": []}。"""
 
 SUBTITLE_CLEAN_NOTE = (
-    "\n\n字幕习惯要求：请省略无实际语义的纯喘息、纯尖叫/痛呼（如「うわあああ！」「ぷはぁー」）、"
-    "非对话应答的单声哼哼（如独自发出的「ん？」），以及句首无意义的惊呼语气词（如「あっ、うわっ！村雨！」只写「村雨！」、「おっ、今日のおやつ何？」只写「今日のおやつ何？」）；"
-    "但在对话中真正用于回应别人的应答词（如「うん」「ええ」「えっ？」）照常保留。"
+    "\n\n字幕习惯要求：\n"
+    "- 只省略不含任何实际词汇的纯非语言发声（如无字拖长叫声「うわあああ」、纯喘气/舒气「ぷはぁー」、非对话应答的孤立哼声「ん？」），"
+    "以及句首无词义的单音气声/惊叹（如「あっ」「おっ」「うわっ」后紧跟正句时只写正句，例如「あっ、うわっ！村雨！」只写「村雨！」）；\n"
+    "- 绝对不要省略或改写任何带有实际词义的台词、呼救、哭喊、对话应答（如「うん」「ええ」「えっ？」）和歌词——"
+    "哪怕是声嘶力竭哭着喊出来的或一闪而过的歌词喊声，也必须一字不差完整转写。"
 )
 
 VERBATIM_FILLER_NOTE = "\n\n逐字要求：口语、语气词、感叹词（如「あっ」「ん？」「うわっ」）均按实际听到的原样保留。"
@@ -647,7 +649,7 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
         try:
             if kind == "gemini":
                 keep_fillers = bool(c.get("keep_fillers", False))
-                extra = ["chat", "fillers:1" if keep_fillers else "fillers:0"]
+                extra = ["chat", "fillers:1" if keep_fillers else "fillers:0v2"]
                 if context:
                     extra.append(hashlib.sha1(context.encode()).hexdigest())
                 if effort:

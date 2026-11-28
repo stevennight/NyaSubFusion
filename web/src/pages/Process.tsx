@@ -523,7 +523,7 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
             <div className="row wrap">
               <label className="row" style={{ gap: 6, cursor: "pointer" }}>
                 <input type="checkbox" checked={Boolean(val("asr.keep_fillers"))} onChange={(e) => set("asr.keep_fillers", e.target.checked)} />
-                <span>逐字保留纯喘息、尖叫与句首惊呼（默认按影视字幕习惯省略）</span>
+                <span>逐字保留无词义的纯气声、哼声与句首单音惊叹（默认按影视字幕习惯省略）</span>
               </label>
             </div>
             <Lbl ctx={ctx} k="asr.api_timing_provider">对时接口</Lbl>
