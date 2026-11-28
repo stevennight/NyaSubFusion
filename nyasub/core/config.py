@@ -66,11 +66,12 @@ class AsrCfg(_M):
     api_chunk_seconds: float = 0             # 每块上传多长（秒）；0 = 自动：OpenRouter 3 分钟（它上游 60 秒超时），其它 10 分钟
     # 多模态大模型识别时，再用这个转写模型（同一个接口，比如 microsoft/mai-transcribe-2）识别一遍，借它的时间：
     # 大模型的字准、时间是估的（常差半秒以上），转写模型有逐字时间；句子起止对到转写模型的时间上，大模型漏掉的短感叹也补上。空 = 不用
-    api_timing_provider: str = ""            # 对时用哪个接口（空 = 和识别同一个；"local" = 本机 faster-whisper；或 providers 里的 name）
+    api_timing_provider: str = ""            # 对时用哪个接口（空 = 和识别同一个；"forced_align" = 本机 ONNX 强制对齐；"local" = 本机 Whisper；或 providers 里的 name）
     api_timing_model: str = ""
     api_effort: str = ""                     # 多模态大模型识别时的思考程度；空 = 不设（使用模型默认）
     api_visual: bool = False                 # 多模态云端语音识别附带画面网格拼图参考（辅助分辨称呼、说话人、人名条与 OP/ED）
     api_visual_interval: float = 5.0         # 画面参考抽帧间隔（秒）
+    keep_fillers: bool = False               # 是否逐字保留无语义语气词/尖叫/句首惊呼（默认关：按影视字幕习惯省略，强制对齐直接卡正文开口）
 
 
 class Region(_M):

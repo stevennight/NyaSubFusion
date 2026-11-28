@@ -240,12 +240,22 @@ def _transcribe_file(ep, path, fmt, language, timed):
     raise _NoTimestamps(str(last))
 
 
-SYSTEM = """你是逐字转写员。把音频里说出来的每一句话按原语言逐字写下来：不翻译、不总结、不润色，口语、语气词、方言照原样写；
+SYSTEM = """你是逐字转写员。把音频里说出来的每一句话按原语言逐字写下来：不翻译、不总结、不润色，口语、方言照原样写；
 不写音乐、音效、笑声之类的说明；听不清的地方按听到的写，不要编。日语、中文照常写，词和词之间不加空格，句末照常加标点。
 按句子分段（一句话一段，长句在停顿处断开，每段不超过 8 秒；换人说话必须另起一段，不要把两个人的话合在同一段），每段给出开始和结束时间（相对这段音频开头，格式 MM:SS.ss）。
 如果能分辨说话人，可选填 speaker（优先填节目信息里的角色名，认不出就填简短编号如「男1」「女1」「旁白」，拿不准可省略）。
 只输出 JSON：{"language": "ISO 639-1 语言代码", "segments": [{"start": "MM:SS.ss", "end": "MM:SS.ss", "text": "...", "speaker": "可选"}]}
 没有人说话就输出 {"language": "", "segments": []}。"""
+
+SUBTITLE_CLEAN_NOTE = (
+    "\n\n字幕习惯要求：\n"
+    "- 只省略不含任何实际词汇的纯非语言发声（如无字拖长叫声「うわあああ」、纯喘气/舒气「ぷはぁー」、非对话应答的孤立哼声「ん？」），"
+    "以及句首无词义的单音气声/惊叹（如「あっ」「おっ」「うわっ」后紧跟正句时只写正句，例如「あっ、うわっ！村雨！」只写「村雨！」）；\n"
+    "- 绝对不要省略或改写任何带有实际词义的台词、呼救、哭喊、对话应答（如「うん」「ええ」「えっ？」）和歌词——"
+    "哪怕是声嘶力竭哭着喊出来的或一闪而过的歌词喊声，也必须一字不差完整转写。"
+)
+
+VERBATIM_FILLER_NOTE = "\n\n逐字要求：口语、语气词、感叹词（如「あっ」「ん？」「うわっ」）均按实际听到的原样保留。"
 
 
 VISUAL_NOTE = ("\n\n附有本段音频对应的参考画面拼图（按时间顺序排列）："
@@ -309,13 +319,14 @@ def _chat_audio_agy(ep, path, fmt, seconds, user, effort="", images=None):
     raise AsrApiError(f"Antigravity CLI 语音识别多次失败：{last_err}") from last_err
 
 
-def _chat_audio(ep, path, fmt, language, seconds, context="", effort="", images=None, vocals_separated: bool = False):
+def _chat_audio(ep, path, fmt, language, seconds, context="", effort="", images=None, vocals_separated: bool = False, keep_fillers: bool = False):
     """多模态大模型（chat/completions + input_audio，或本机 Antigravity CLI）：返回 {"language", "segments": [...]}。
     context：节目说明（「资料」里填的，比如从网上贴的角色表），让模型写对人名（「犬川」不写成同一部剧里另一个人的「犬飼」）。
     images：可选参考画面拼图列表 [{"path", "label"}]。"""
     from ..llm.client import parse_json
 
     user = f"这段音频长 {seconds:.1f} 秒（{int(seconds // 60):02d}:{seconds % 60:05.2f}）。语言：{language or '请自动判断'}。"
+    user += VERBATIM_FILLER_NOTE if keep_fillers else SUBTITLE_CLEAN_NOTE
     if vocals_separated:
         user += "\n（说明：本段原声伴奏较强，已先去除背景音乐；若为歌声、OP/ED 或说唱请正常转写歌词。）"
     if images:
@@ -637,20 +648,18 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
                                                    Path(tmp.name) / f"vis_{a:09.3f}", interval=vis_interval)
         try:
             if kind == "gemini":
-                if context or effort or grids:
-                    extra = ["chat"]
-                    if context:
-                        extra.append(hashlib.sha1(context.encode()).hexdigest())
-                    if effort:
-                        extra.append(f"effort:{effort}")
-                    if grids:
-                        extra.append(f"vis:{vis_interval:g}:{len(grids)}")
-                else:
-                    extra = "chat"
+                keep_fillers = bool(c.get("keep_fillers", False))
+                extra = ["chat", "fillers:1" if keep_fillers else "fillers:0v2"]
+                if context:
+                    extra.append(hashlib.sha1(context.encode()).hexdigest())
+                if effort:
+                    extra.append(f"effort:{effort}")
+                if grids:
+                    extra.append(f"vis:{vis_interval:g}:{len(grids)}")
                 try:
                     resp, hit = _cached(cache_dir, key_of(path, extra),
                                         lambda: _chat_audio(ep, path, f, language, b - a, context, effort=effort,
-                                                            images=grids, vocals_separated=vocals_sep))
+                                                            images=grids, vocals_separated=vocals_sep, keep_fillers=keep_fillers))
                 except _Truncated as e:
                     if b - a < SPLIT_MIN * 2:
                         raise AsrApiError(f"语音识别：{e}，这一块已经很短，没法再切") from e
@@ -716,7 +725,8 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
         _run_parallel(chunks[1:], chunk_job, done)
     finally:
         tmp.cleanup()
-    parts = [(lo, hi, results[(a, b, lo, hi)][0]) for a, b, lo, hi in chunks]
+    parts = [(lo, hi, [dict(s, _chunk=ci) for s in results[(a, b, lo, hi)][0]]) for ci, (a, b, lo, hi) in enumerate(chunks)]
+    chunk_spans = [(a, b) for a, b, _, _ in chunks]
     segs = stitch(parts)
     junk = tuple(junk)
     out = []
@@ -727,12 +737,22 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
                  words=[dict(x, s=round(x["s"] + offset, 3), e=round(x["e"] + offset, 3)) for x in s["words"]])
         item = {"id": f"a{len(out) + 1}", "start": s["start"], "end": s["end"], "text": s["text"],
                 "words": s["words"], "timing": s["timing"]}
+        if "_chunk" in s:
+            item["_chunk"] = s["_chunk"]
         if s.get("speaker"):
             item["speaker"] = s["speaker"]
         out.append(item)
     timing_provider = (c.get("api_timing_provider") or "").strip() if kind == "gemini" else ""
     timing_model = (c.get("api_timing_model") or "").strip() if kind == "gemini" else ""
-    if timing_provider == "local":
+    if timing_provider == "forced_align":
+        from . import forced_align
+
+        log("对时：使用本机轻量 ONNX 强制对齐（MMS-300M）按上传音频块整块联合卡准音素")
+        out = forced_align.align_segments(out, wav, language=language or state["lang"] or "", c=c, offset=offset,
+                                          chunk_spans=chunk_spans)
+    elif timing_provider == "local":
+        for s in out:
+            s.pop("_chunk", None)
         if local_ref:
             log(f"对时：再用本机 faster-whisper（{c.get('model') or 'default'}）跑逐字时间，对齐大模型文字")
             out = align_to_reference(out, local_ref())
@@ -741,14 +761,17 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
     elif timing_model:
         tep = timing_ep or dict(ep, model=timing_model)
         if tep.get("kind", "openai") != "openai":
-            log(f"对时：接口「{tep.get('name') or tep.get('kind')}」不支持转写对时，已跳过（可将「对时接口」选为「本机 faster-whisper」或 OpenAI 兼容接口）")
+            log(f"对时：接口「{tep.get('name') or tep.get('kind')}」不支持转写对时，已跳过（可将「对时接口」选为「本机强制对齐」或 OpenAI 兼容接口）")
         else:
             log(f"对时：再用 {tep.get('name') or tep['base_url']} · {timing_model} 识别一遍，句子的起止对到它的时间上")
             ref, _ = transcribe(wav, dict(c, api_kind="transcribe", api_model=timing_model, api_timing_model="", api_timing_provider="", context="", names=[]),
                                 dict(tep, model=timing_model), language, offset, duration, junk, cache_dir)
             out = align_to_reference(out, ref)
-    # 按人声轨 50ms 音量包络收紧静音边界（切掉句首提前亮字与句尾长静音拖尾）
-    out = snap_to_vocal_envelope(out, w, offset=offset)
+    # 清理内部块标记；若未走 forced_align（它已自带精细人声包络精修），再做 50ms 音量包络收紧静音边界
+    for s in out:
+        s.pop("_chunk", None)
+    if timing_provider != "forced_align":
+        out = snap_to_vocal_envelope(out, w, offset=offset)
     timing = {t: sum(1 for s in out if s["timing"] == t) for t in ("word", "aligned", "segment", "clip")}
     log(f"云端识别：{len(out)} 段（时间精度：" + "，".join(f"{n} {k}" for k, n in
         (("逐字", timing["word"]), ("逐句、借转写模型的时间", timing["aligned"]), ("逐句", timing["segment"]),
