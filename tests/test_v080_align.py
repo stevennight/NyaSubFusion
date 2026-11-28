@@ -239,6 +239,29 @@ def test_song_alignment_2_to_1_split_prevents_verse2_jump(tmp_path):
     assert n == 5
     assert cues[3]["orig"]["text"] == "♪ 花はあるじ"
     assert cues[4]["orig"]["text"] == "♪ 鳥は友"
+    assert cues[3]["song_ref"]["split"] == "first"
+    assert cues[4]["song_ref"]["split"] == "second"
+
+    # 2 对 1 拆分后若仅前半句有译文，绝不把半句译文写入整行歌词
+    cues[3]["tr"]["zh-Hans"] = {"text": "♪ 花儿是主人"}
+    assert songs_mod.save_translated_songs(cues, tmp_path, "zh-Hans") == 0
+    saved = songs_mod.load_songs(tmp_path)[0]["lines"][3]
+    assert not saved["tr"].get("zh-Hans")
+
+    # 前后两半均有译文时，拼接成完整整行译文沉淀回歌曲库，后续整行命中不再少一半
+    cues[4]["tr"]["zh-Hans"] = {"text": "♪ 鸟儿是朋友"}
+    assert songs_mod.save_translated_songs(cues, tmp_path, "zh-Hans") == 1
+    saved = songs_mod.load_songs(tmp_path)[0]["lines"][3]
+    assert saved["tr"]["zh-Hans"] == "花儿是主人 鸟儿是朋友"
+
+    # 后续单条整行命中时自动锁定完整译文
+    ep_full = [
+        {"id": "q1", "start": 250.0, "end": 255.0, "type": "song",
+         "orig": {"lang": "ja", "text": "♪ 花はあるじ 鳥は友"}, "tr": {}},
+    ]
+    assert songs_mod.align_and_fill_songs(ep_full, tmp_path, config.Config(), tgt_code="zh-Hans") == 1
+    assert ep_full[0]["song_locked"] is True
+    assert ep_full[0]["tr"]["zh-Hans"]["text"] == "♪ 花儿是主人 鸟儿是朋友"
 
 
 def test_trim_outlier_spans_and_safe_overlap():
@@ -286,3 +309,20 @@ def test_layout_reading_buffer_respects_gaps_and_onscreen():
     # 经过 layout.build 导出不再二次拉动（审校页手动修改完全保真）
     items = layout.build(cues, prof, cfg, "ja")
     assert items[0]["start"] == 9.92 and items[1]["end"] == 14.35
+
+
+def test_visual_width_and_sentence_punct_wrapping():
+    """视觉宽度 + 句末标点优先级折行：
+    1) 英日混排视觉宽度未超限时不再因半角字符数虚高而硬换行；
+    2) 真超限时优先断在句末标点（asking. / draw.）后，绝不把短英文词组劈成 was / asking.。"""
+    from nyasub import lang
+
+    ja = lang.get("ja")
+    # 视觉宽 ~21.2 <= 30：保持一行不强折
+    s1 = "♪ This heart was asking. いつか還るまで"
+    assert ja.wrap(s1, 30) == [s1]
+    # 窄行宽（20）必须折行时：断在 asking. 后，不把 This heart was asking. 劈开
+    assert ja.wrap(s1, 20) == ["♪ This heart was asking.", "いつか還るまで"]
+    # 超长英文句：断在 draw. 后，不断成 "... draw. It / believes? ..."
+    s2 = "♪ Shadow which GOD draw. It believes? It does not believe?"
+    assert ja.wrap(s2, 30) == ["♪ Shadow which GOD draw.", "It believes? It does not believe?"]

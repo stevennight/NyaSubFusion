@@ -4,6 +4,7 @@
 原文和任何目标语言的译文都走同一套语言包。注音 / 转写（振假名、拼音…）在 M2 加入。
 """
 import re
+import unicodedata
 
 
 # 分屏、换行的要求（各语言共用）
@@ -64,11 +65,38 @@ class LanguagePack:
 
     # ---------- 断行 ----------
     def break_levels(self, text: str) -> dict[int, int]:
-        """text 里能断开的位置（断在第 p 个字之前）有多好：3 空格 / 标点后（小句的边界），2 小句里的自然停顿，
-        1 词与词之间。不在里面的位置在一个词中间，尽量不断。默认只认空格 / 标点；中文、日文按分词补上词边界。"""
-        out = {p: 3 for p in range(1, len(text)) if text[p - 1] in self.break_after}
+        """text 里能断开的位置（断在第 p 个字之前）有多好：
+        4 句末标点后（。！？.!?，不把完整英文/日文句子从中间劈开）；
+        3 句中标点 / 全角空格 / 中日文间空格后；
+        2 小句里的自然停顿 / 英文词间半角空格（不轻易劈开短英文词组）；
+        1 词与词之间。不在里面的位置在一个词中间，尽量不断。"""
+        out: dict[int, int] = {}
+        n = len(text)
+        _sent_end = set("。！？.!?")
+        for p in range(1, n):
+            prev_ch = text[p - 1]
+            if prev_ch in _sent_end:
+                # 排除小数点（如 3.5）和连续省略号内部（...）
+                if prev_ch == "." and ((p < n and text[p].isdigit()) or (p < n and text[p] == ".")):
+                    continue
+                out[p] = 4
+                # 若句末标点后紧跟空格（如 "asking. いつか"），空格之后的位置也标为 4（避免行首留空格）
+                q = p
+                while q < n and text[q] in " \t　":
+                    q += 1
+                if q > p and q < n:
+                    out[q] = 4
+            elif prev_ch in self.break_after:
+                # 两个 ASCII 字母/数字之间的半角空格降为 2 级，优先在句末标点或英日边界断开，不把短英文词组劈成两半
+                if (prev_ch == " " and p >= 2 and text[p - 2].isascii() and text[p - 2].isalnum()
+                        and text[p].isascii() and text[p].isalnum()):
+                    out[p] = max(out.get(p, 0), 2)
+                else:
+                    out[p] = max(out.get(p, 0), 3)
         if self.word_based:
-            out.update({p: 3 for p in range(1, len(text)) if text[p] == " "})
+            for p in range(1, n):
+                if text[p] == " ":
+                    out[p] = max(out.get(p, 0), 3)
         return out
 
     def _break_points(self, text: str) -> dict[int, int]:
@@ -144,7 +172,7 @@ def _score(level, pos, target):
 
 # 折行的代价（整行一起选断点，总代价最小）：断点越差越贵，在词中间断几乎不可接受；
 # 多一行要一点代价（为了不拆开小句可以多一行，只为凑满不行）；一两个字孤零零占一行（“嗯 / 不过……”）要罚
-_BREAK_COST = {3: 0, 2: 4, 1: 8}
+_BREAK_COST = {4: -2.0, 3: 0.0, 2: 4.0, 1: 8.0}
 _MID_WORD = 40
 _PER_LINE = 5
 _SHORT_LINE = 12
@@ -153,13 +181,23 @@ _ORPHAN = 6        # 最后一行只有三四个字
 _TOP_HEAVY = 0.25  # 上一行比最后一行每长一个字
 
 
+def _char_width(ch: str) -> float:
+    """视觉宽度（以 1 个全角汉字/假名为 1.0）：半角拉丁字母、数字、半角空格/标点按 0.55 计，避免英日/中英混排虚撑行长。"""
+    ea = unicodedata.east_asian_width(ch)
+    return 1.0 if ea in ("W", "F", "A") else 0.55
+
+
+def _vis_width(s: str) -> float:
+    return sum(_char_width(ch) for ch in s)
+
+
 def _wrap_chars(text, maxc, levels, no_start, no_end=frozenset()):
-    """按字数断行：整行一起选断点，使总代价最小——断在好的断点上（空格 / 标点 > 小句里的停顿 > 词与词之间），
+    """按视觉宽度断行：整行一起选断点，使总代价最小——断在好的断点上（句末标点 > 句中标点/全角空格 > 停顿/英文词间 > 词边界），
     不断在一个词中间；为了不拆开小句可以多一行；不留孤零零的一两个字；同样好时各行尽量等长；禁则字符不放行首、开括号不放行末。
     levels(line) → {位置: 好坏}（见 LanguagePack.break_levels）。"""
     out = []
     for line in text.split("\n"):
-        if len(line) > maxc:
+        if _vis_width(line) > maxc + 1e-6:
             out += _best_breaks(line, maxc, levels(line), no_start, no_end)
         elif line:
             out.append(line)
@@ -168,20 +206,28 @@ def _wrap_chars(text, maxc, levels, no_start, no_end=frozenset()):
 
 def _best_breaks(line, maxc, lv, no_start, no_end=frozenset()):
     n = len(line)
+    # 视觉宽度前缀和，O(1) 计算任意切片视觉宽度
+    pref = [0.0] * (n + 1)
+    for i, ch in enumerate(line):
+        pref[i + 1] = pref[i] + _char_width(ch)
 
     def brk(p):  # 在 p 处断开的代价；None = 不能断（下一行会以禁则字符开头、这一行以开括号结尾）
         if line[p] in no_start or line[p - 1] in no_end:
             return None
         return _BREAK_COST.get(lv.get(p), _MID_WORD)
 
+    def seg_width(q, p):
+        s = line[q:p].strip("　 ")
+        return _vis_width(s)
+
     def seg_cost(q, p):  # line[q:p] 这一行本身的代价
-        k = len(line[q:p].strip("　 "))
-        c = _PER_LINE + (_SHORT_LINE if k < 3 else _SHORT3 if k == 3 else 0) + 0.005 * k * k  # 平方项：同样好时让各行等长
+        k = seg_width(q, p)
+        c = _PER_LINE + (_SHORT_LINE if k < 3.0 else _SHORT3 if k <= 3.5 else 0) + 0.005 * k * k  # 平方项：同样好时让各行等长
         if p == n and q > 0:
-            if k <= 4:
+            if k <= 4.0:
                 c += _ORPHAN  # 最后一行只剩一个名字、一个词（“…丈夫｜武光”）
-            prev = len(line[back[q]:q].strip("　 "))
-            c += _TOP_HEAVY * max(0, prev - k - 2)  # 习惯上第一行短、第二行长：不强制，差一两个字不管
+            prev = seg_width(back[q], q)
+            c += _TOP_HEAVY * max(0.0, prev - k - 2.0)  # 习惯上第一行短、第二行长：不强制，差一两个字不管
         return c
 
     best = [None] * (n + 1)
@@ -191,14 +237,29 @@ def _best_breaks(line, maxc, lv, no_start, no_end=frozenset()):
         b = 0 if p == n else brk(p)
         if b is None:
             continue
-        for q in range(max(0, p - maxc), p):
+        # 找出满足 pref[p] - pref[q] <= maxc 的最小 q，按升序遍历（同代价时优先较短的第一行，符合底重金字塔字幕习惯）
+        q0 = p - 1
+        while q0 > 0 and pref[p] - pref[q0 - 1] <= maxc + 1e-6:
+            q0 -= 1
+        for q in range(q0, p):
             if best[q] is None:
                 continue
             c = best[q] + seg_cost(q, p) + b
             if best[p] is None or c < best[p]:
                 best[p], back[p] = c, q
-    if best[n] is None:  # 怎么断都会把禁则字符放到行首：只好按字数切
-        return [line[i:i + maxc] for i in range(0, n, maxc)]
+    if best[n] is None:  # 怎么断都会把禁则字符放到行首：按视觉宽度硬切
+        chunks, cur, cw = [], [], 0.0
+        for ch in line:
+            w = _char_width(ch)
+            if cur and cw + w > maxc + 1e-6:
+                chunks.append("".join(cur).strip("　 "))
+                cur, cw = [ch], w
+            else:
+                cur.append(ch)
+                cw += w
+        if cur:
+            chunks.append("".join(cur).strip("　 "))
+        return [x for x in chunks if x]
     cuts, p = [], n
     while p > 0:
         cuts.append(p)

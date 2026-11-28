@@ -235,8 +235,11 @@ def test_auto_split_screens_at_break_points():
     zh = lang.get("zh-Hans")
     screens = layout._screens(zh, "这些家族会诞生被兽神选中的孩子　听说教会收养他们是为了得到那份力量", 16, 2)
     assert screens == [["这些家族会诞生被兽神选中的孩子"], ["听说教会收养他们", "是为了得到那份力量"]]
-    # 原来的两行（标题 / 罗马字）各自成屏，罗马字那行折成两行也不拆开
-    assert layout._screens(zh, "新日本风土记\nSHIN NIHON FUDOKI", 16, 2) == [["新日本风土记"], ["SHIN", "NIHON FUDOKI"]]
+    # 原来的两行（标题 / 短罗马字）按视觉宽度放得下时合在一屏；超宽的英文行才折成两行各自成屏
+    assert layout._screens(zh, "新日本风土记\nSHIN NIHON FUDOKI", 16, 2) == [["新日本风土记", "SHIN NIHON FUDOKI"]]
+    assert layout._screens(zh, "新日本风土记\nSHIN NIHON FUDOKI DOCUMENTARY SERIES", 16, 2) == [
+        ["新日本风土记"], ["SHIN NIHON FUDOKI", "DOCUMENTARY SERIES"]
+    ]
 
 
 def test_wrap_no_orphan_and_short_first_line():

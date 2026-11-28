@@ -773,8 +773,9 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
     if timing_provider != "forced_align":
         out = snap_to_vocal_envelope(out, w, offset=offset)
     timing = {t: sum(1 for s in out if s["timing"] == t) for t in ("word", "aligned", "segment", "clip")}
+    aligned_lbl = "逐句、本机强制对齐" if timing_provider == "forced_align" else "逐句、借转写模型的时间"
     log(f"云端识别：{len(out)} 段（时间精度：" + "，".join(f"{n} {k}" for k, n in
-        (("逐字", timing["word"]), ("逐句、借转写模型的时间", timing["aligned"]), ("逐句", timing["segment"]),
+        (("逐字", timing["word"]), (aligned_lbl, timing["aligned"]), ("逐句", timing["segment"]),
          ("小段", timing["clip"])) if n) + f"），请求 {state['calls']} 次，复用缓存 {state['hits']} 次")
     if timing["segment"] + timing["clip"] and not timing["word"] and not timing["aligned"]:
         log("接口没给逐字时间：字幕自动对时改按逐句时间估计（误差大约 0.2 秒）")
