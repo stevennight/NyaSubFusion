@@ -499,7 +499,10 @@ def align_and_fill_songs(cues: list[dict], series_dir: Path | None, cfg, cache_d
             if not std_orig.startswith(("♪", "♬")):
                 std_orig = "♪ " + std_orig
             c["orig"]["text"] = std_orig
-            c["song_ref"] = {"id": song["id"], "title": song["title"], "lines": [j0, j1]}
+            ref = {"id": song["id"], "title": song["title"], "lines": [j0, j1]}
+            if bi in split_pairs:
+                ref["split"] = split_pairs[bi][1]
+            c["song_ref"] = ref
             if bi not in split_pairs:
                 # 若区间内每一行都已有锁定译文，拼接后直接锁定
                 tr_parts = [(song["lines"][k].get("tr") or {}).get(tgt_code, "").strip() for k in range(j0, j1)]
@@ -539,7 +542,10 @@ def align_and_fill_songs(cues: list[dict], series_dir: Path | None, cfg, cache_d
 
 
 def save_translated_songs(cues: list[dict], series_dir: Path | None, tgt_code: str) -> int:
-    """翻译完成后，把本集已对齐歌曲的新译文沉淀回作品级 songs.json，供后续集数复用。"""
+    """翻译完成后，把本集已对齐歌曲的新译文沉淀回作品级 songs.json，供后续集数复用。
+    - 1 对 1 整行匹配：仅当本条原文确实覆盖完整歌词行时写入；
+    - 2 对 1 拆分匹配（split == "first" / "second"）：仅当同一歌词行的前后两半都有译文时拼接后写入，
+      绝不把前半句译文单独写进整行歌词（避免后续集数整行命中时译文少一半）。"""
     if not series_dir:
         return 0
     songs = load_songs(series_dir)
@@ -547,29 +553,55 @@ def save_translated_songs(cues: list[dict], series_dir: Path | None, tgt_code: s
         return 0
     by_id = {s["id"]: s for s in songs}
     updated = 0
+    pending_first: dict[tuple[str, int], str] = {}
+
     for c in cues:
         ref = c.get("song_ref")
         if not ref or ref.get("id") not in by_id:
             continue
-        tr_text = ((c.get("tr") or {}).get(tgt_code) or {}).get("text", "").strip()
-        if not tr_text:
-            continue
         song = by_id[ref["id"]]
         song_lines = song.get("lines") or []
         span = ref.get("lines")
+        split_role = ref.get("split")
+        tr_text = _strip_music(((c.get("tr") or {}).get(tgt_code) or {}).get("text", ""))
+
         if isinstance(span, list) and len(span) == 2:
             j0, j1 = span
-            # 1 对 1 精确沉淀到单行；1 对多时仅当单行无译文且恰好对应 1 行才逐行写，避免跨行错配
-            if j1 - j0 == 1 and 0 <= j0 < len(song_lines):
+            if j1 - j0 != 1 or not (0 <= j0 < len(song_lines)):
+                continue
+            key = (ref["id"], j0)
+            if split_role == "first":
+                if tr_text:
+                    pending_first[key] = tr_text
+                else:
+                    pending_first.pop(key, None)
+                continue
+            if split_role == "second":
+                first_tr = pending_first.pop(key, "")
+                if not first_tr or not tr_text:
+                    continue
                 tr_map = song_lines[j0].setdefault("tr", {})
                 if not tr_map.get(tgt_code):
-                    tr_map[tgt_code] = _strip_music(tr_text)
+                    tr_map[tgt_code] = f"{first_tr} {tr_text}"
                     updated += 1
-        elif isinstance(ref.get("line"), int) and 0 <= ref["line"] < len(song_lines):
+                continue
+            if not tr_text:
+                continue
+            # 非拆分 1 对 1：校验本条原文与歌词库整行一致，防止旧数据/半句误污染整行译文
+            cue_orig = _strip_music((c.get("orig") or {}).get("text", ""))
+            line_orig = _strip_music(song_lines[j0].get("orig", ""))
+            if cue_orig and line_orig and cue_orig != line_orig:
+                continue
+            tr_map = song_lines[j0].setdefault("tr", {})
+            if not tr_map.get(tgt_code):
+                tr_map[tgt_code] = tr_text
+                updated += 1
+        elif tr_text and isinstance(ref.get("line"), int) and 0 <= ref["line"] < len(song_lines):
             tr_map = song_lines[ref["line"]].setdefault("tr", {})
             if not tr_map.get(tgt_code):
-                tr_map[tgt_code] = _strip_music(tr_text)
+                tr_map[tgt_code] = tr_text
                 updated += 1
+
     if updated:
         save_songs(series_dir, songs)
         log(f"作品歌曲库已更新：沉淀 {updated} 句标准歌词译文")
