@@ -64,6 +64,9 @@ export const api = {
   clearOrphans: (pid: string) => call<{ ok: boolean }>(`/api/projects/${pid}/edits/orphans`, { method: "DELETE" }),
   // 几条一起改审校状态（播放看过的一批自动标成已审），算一步撤销
   setReview: (pid: string, ids: string[], review: "ok" | "todo" | "flag") => call<EditResult>(`/api/projects/${pid}/review`, json("POST", { ids, review })),
+  // 批量修改多条字幕的位置对齐 / 排布等属性，算一步撤销
+  batchEditCues: (pid: string, ids: string[], fields: Record<string, unknown>) =>
+    call<EditResult>(`/api/projects/${pid}/cues/batch`, json("POST", { ids, fields })),
   // 统一译法：原文相同 / 相近、译法不一样的字幕，大模型逐组判断要不要统一（改动算一步撤销，改过的标待审校）
   unify: (pid: string) => call<EditResult & { groups: number; same: number; changed: number }>(`/api/projects/${pid}/unify`, { method: "POST" }),
   undoRedo: (pid: string, action: "undo" | "redo") => call<EditResult>(`/api/projects/${pid}/edits/${action}`, { method: "POST" }),

@@ -929,6 +929,34 @@ def test_dialogue_vertical_preset_and_manual_override(tmp_path):
     assert "vchars" not in ass.place(layout.build([info_v_to_h], prof, cfg, "ja"), prof, cfg.render.styles, 16 / 9, [])[3][0]
 
 
+def test_align_corner_presets_and_ass_export(tmp_path):
+    """手动指定九宫格停靠角（如左上角 \\an7 放背景歌词、右上角 \\an9）：
+    1. 预览坐标与 ASS 标签一致；2. 不和底部普通台词互相截断时间；3. 带注音时也按左/右对齐。"""
+    cfg = config.Config()
+    prof = ProfileCfg(name="t", layers=[LayerCfg(role="original"), LayerCfg(role="translation")])
+    song_tl = {"id": "s1", "start": 10.0, "end": 16.0, "type": "song", "onscreen": False, "align": 7,
+               "orig": {"lang": "ja", "text": "こつんと街を打つ"}, "tr": {"zh-Hans": {"text": "轻敲街道"}}, "sources": ["a1"]}
+    dlg_bot = {"id": "d1", "start": 12.0, "end": 15.0, "type": "dialogue", "onscreen": False,
+               "orig": {"lang": "ja", "text": "こんにちは"}, "tr": {"zh-Hans": {"text": "你好"}}, "sources": ["c1"]}
+    song_tr = {"id": "s2", "start": 20.0, "end": 24.0, "type": "song", "onscreen": False, "align": 9,
+               "orig": {"lang": "ja", "text": "夕立にざわめく"}, "tr": {"zh-Hans": {"text": "骤雨喧哗"}}, "sources": ["a2"]}
+    items = layout.build([song_tl, dlg_bot, song_tr], prof, cfg, "ja")
+    # 左上角歌词与底部台词同时显示，不互相截断结束时间
+    by_cue = {it["cue"]: it for it in items}
+    assert by_cue["s1"]["end"] == 16.0 and by_cue["d1"]["start"] == 12.0
+
+    px, py, _, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, [])
+    p_by = {p["item"]["cue"]: p for p in placed}
+    assert p_by["s1"]["an"] == 7 and p_by["s1"]["x"] == 46 and p_by["s1"]["y"] == 46
+    assert p_by["s2"]["an"] == 9 and p_by["s2"]["x"] == px - 46 and p_by["s2"]["y"] == 46
+
+    out = tmp_path / "aligned.ass"
+    ass.write(out, items, prof, cfg.render.styles, 16 / 9, [])
+    evs = [l for l in out.read_text(encoding="utf-8-sig").splitlines() if l.startswith("Dialogue:")]
+    assert any("{\\an7\\pos(46,46)}" in l and "こつんと街を打つ" in l for l in evs)
+    assert any(f"{{\\an9\\pos({px - 46},46)}}" in l and "夕立にざわめく" in l for l in evs)
+
+
 def test_edited_translation_keeps_segments(sample):
     """只改了译文（把放错段的半句剪掉）：原文照没改过时一样整理（落在同一条字幕中间的“｜”合回去），
     和译文段数一样，照常分段——不会因为对不上整条变成一段、“｜”露在字里。"""

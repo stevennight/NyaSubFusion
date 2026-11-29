@@ -257,6 +257,24 @@ def _vchars(cols, bx0, by0, w, size):
             for i, col in enumerate(cols) for j, ch in enumerate(col) if ch]
 
 
+def _dock_pos(an, w, h, px, py, margin_h=46, margin_v=46):
+    """按 ASS 九宫格锚点 an（1-3 底部左/中/右，4-6 中部，7-9 顶部左/中/右）计算停靠坐标 (x, y, bx0, by0)。"""
+    col = (an - 1) % 3
+    if col == 0:
+        x, bx0 = margin_h, margin_h
+    elif col == 1:
+        x, bx0 = px / 2, px / 2 - w / 2
+    else:
+        x, bx0 = px - margin_h, px - margin_h - w
+    if an >= 7:
+        y, by0 = margin_v, margin_v
+    elif an >= 4:
+        y, by0 = py / 2, py / 2 - h / 2
+    else:
+        y, by0 = py - margin_v, py - margin_v - h
+    return x, y, bx0, by0
+
+
 def _box(start, end, x0, x1, top, bottom):
     return {"start": start, "end": end, "x0": x0, "x1": x1, "top": top, "bottom": bottom}
 
@@ -330,11 +348,16 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
         auto_v = (getattr(profile, "info_vertical", True) and profile.info_mode == "near" and bool(it.get("rect"))
                   and is_vertical(it["rect"], aspect) and it["layers"][0][1].split("-")[0] in VERTICAL_LANGS)
         vert = it["vertical"] if it.get("vertical") is not None else auto_v
-        if vert:  # 竖排：贴着竖条放，手动拖过的底边中点放在拖到的地方
+        if vert:  # 竖排：贴着竖条放，手动拖过的按锚点放，指定了停靠位的按九宫格停靠
             size = info_st.size
             cols, w, h = _vertical(it, size, px, py, aspect)
             if it.get("pos"):
-                bx0, by0 = it["pos"][0] * px - w / 2, it["pos"][1] * py - h
+                an = it.get("align") or 2
+                ax, ay = it["pos"][0] * px, it["pos"][1] * py
+                bx0 = ax if an % 3 == 1 else ax - w / 2 if an % 3 == 2 else ax - w
+                by0 = ay if an >= 7 else ay - h / 2 if an >= 4 else ay - h
+            elif it.get("align"):
+                _, _, bx0, by0 = _dock_pos(it["align"], w, h, px, py, margin_v=margin_v)
             elif it.get("rect"):
                 _, _, _, bx0, by0 = _info_spot(it, True, w, h, px, py, boxes)
             else:
@@ -343,8 +366,18 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
             placed.append({"kind": "info", "item": it, "an": 7, "x": round(bx0), "y": round(by0),
                            "vbox": [round(bx0), round(by0), round(w), round(h)], "vchars": _vchars(cols, bx0, by0, w, size)})
-        elif it.get("pos"):  # 手动拖过：底边中点放在拖到的地方
-            placed.append({"kind": "info", "item": it, "an": 2, "x": round(it["pos"][0] * px), "y": round(it["pos"][1] * py)})
+        elif it.get("pos"):  # 手动拖过：按锚点放在拖到的地方（默认底边中点 \an2）
+            an = it.get("align") or 2
+            placed.append({"kind": "info", "item": it, "an": an, "x": round(it["pos"][0] * px), "y": round(it["pos"][1] * py)})
+        elif it.get("align"):  # 手动指定了停靠角/对齐
+            m = fonts.metrics(info_st.font)
+            w = max((m.width(l, info_st.size) for l in lines), default=0)
+            h = len(lines) * info_st.size * 1.25
+            an = it["align"]
+            x, y, bx0, by0 = _dock_pos(an, w, h, px, py, margin_v=margin_v)
+            if profile.avoid_hardsub:
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+            placed.append({"kind": "info", "item": it, "an": an, "x": round(x), "y": round(y)})
         elif profile.info_mode == "near" and it.get("rect"):
             m = fonts.metrics(info_st.font)
             w = max(m.width(l, info_st.size) for l in lines)
@@ -368,7 +401,12 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             size = used[style_name].size
             cols, w, h = _vertical(it, size, px, py, aspect)
             if it.get("pos"):
-                bx0, by0 = it["pos"][0] * px - w / 2, it["pos"][1] * py - h
+                an = it.get("align") or 2
+                ax, ay = it["pos"][0] * px, it["pos"][1] * py
+                bx0 = ax if an % 3 == 1 else ax - w / 2 if an % 3 == 2 else ax - w
+                by0 = ay if an >= 7 else ay - h / 2 if an >= 4 else ay - h
+            elif it.get("align"):
+                _, _, bx0, by0 = _dock_pos(it["align"], w, h, px, py, margin_v=margin_v)
             elif it.get("near"):
                 _, _, _, bx0, by0 = _info_spot(dict(it, rect=it["near"]), is_vertical(it["near"], aspect), w, h, px, py, boxes)
             else:
@@ -379,12 +417,20 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                            "style": style_name, "x": round(bx0), "y": round(by0),
                            "vbox": [round(bx0), round(by0), round(w), round(h)], "vchars": _vchars(cols, bx0, by0, w, size)})
             continue
-        if it.get("pos"):  # 手动拖过：不再自动避让硬字幕
-            x, y = round(it["pos"][0] * px), round(it["pos"][1] * py)
-            placed.append({"kind": "main", "item": it, "margin_v": py - y, "rows": rows, "ruby": ruby, "x": x, "y": y})
-            continue
         w = max((r["width"] for r in rows), default=0) + 12
         h = sum(r["height"] for r in rows)
+        if it.get("pos"):  # 手动拖过：不再自动避让硬字幕；若同时指定了对齐锚点，沿用该锚点
+            an = it.get("align") or 2
+            x, y = round(it["pos"][0] * px), round(it["pos"][1] * py)
+            placed.append({"kind": "main", "item": it, "margin_v": py - y, "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
+            continue
+        if it.get("align"):  # 手动指定了停靠角/对齐（如左上角左对齐 \an7 放背景歌词）
+            an = it["align"]
+            x, y, bx0, by0 = _dock_pos(an, w, h, px, py, margin_v=margin_v)
+            placed.append({"kind": "main", "item": it, "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby,
+                           "an": an, "x": round(x), "y": round(y)})
+            boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+            continue
         if it.get("near"):  # 跟着画面上的某块字（几个人同时说话、各自的字打在各自旁边）：和说明一样贴着那块字放
             _, _, _, bx0, by0 = _info_spot(dict(it, rect=it["near"]), is_vertical(it["near"], aspect), w, h, px, py, boxes)
             x, y = round(bx0 + w / 2), round(by0 + h)
@@ -425,7 +471,13 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
             out.append(f"Dialogue: 1,{ts(it['start'])},{ts(it['end'])},{profile.info_style},,0,0,0,,{tag}{text}")
             continue
         if p["ruby"]:
-            out += _positioned(it, p["rows"], px, py - p["margin_v"], p.get("x"))
+            an = p.get("an") or 2
+            total_h = sum(r["height"] for r in p["rows"])
+            if p.get("y") is not None:
+                bottom = p["y"] + total_h if an >= 7 else (p["y"] + total_h / 2 if an >= 4 else p["y"])
+            else:
+                bottom = py - p["margin_v"]
+            out += _positioned(it, p["rows"], px, bottom, p.get("x"), an=an)
             continue
         first = it["layers"][0][0].style
         parts = []
@@ -437,7 +489,8 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
             continue
         body = "\\N".join(parts)
         if p.get("x") is not None:
-            body = f"{{\\an2\\pos({p['x']},{p['y']})}}" + body
+            an = p.get("an") or 2
+            body = f"{{\\an{an}\\pos({p['x']},{p['y']})}}" + body
         out.append(f"Dialogue: 0,{ts(it['start'])},{ts(it['end'])},{first},,0,0,{p['margin_v']},,{body}")
     _save(path, out)
 
@@ -478,15 +531,22 @@ def _rows(it, used):
     return rows
 
 
-def _positioned(it, rows, px, bottom, cx=None):
+def _positioned(it, rows, px, bottom, cx=None, an=2):
     """逐块定位：底字和注音都用 \\an2 以同一个中心 x 定位，注音一定正好在底字上方；
-    宽度只影响块与块之间的间距。没有注音的块用 \\an1 从左边定位。"""
+    宽度只影响块与块之间的间距。没有注音的块用 \\an1 从左边定位。
+    an 的列（1/4/7 左对齐、2/5/8 居中、3/6/9 右对齐）决定每行的起始横坐标。"""
     out = []
     t0, t1 = ts(it["start"]), ts(it["end"])
     y = bottom
     for r in reversed(rows):
         ly, st = r["ly"], r["st"]
-        x = (px / 2 if cx is None else cx) - r["width"] / 2
+        ax = px / 2 if cx is None else cx
+        if an % 3 == 1:
+            x = ax
+        elif an % 3 == 0:
+            x = ax - r["width"]
+        else:
+            x = ax - r["width"] / 2
         ruby_y = y - st.size - st.size * RUBY_GAP
         col = _inline_color(ly.annotate.color) if ly.annotate.color else ""
         bord = st.outline * ly.annotate.size

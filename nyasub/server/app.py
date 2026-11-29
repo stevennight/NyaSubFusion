@@ -1207,7 +1207,7 @@ def create_app(token: str | None = None) -> FastAPI:
                 base.update(style=p.get("style") or it["layers"][0][0].style, type=it.get("type"),
                             x=p.get("x"), y=p.get("y"), vbox=p["vbox"], vchars=p["vchars"])
             else:
-                base.update(margin_v=p["margin_v"], type=it.get("type"), x=p.get("x"), y=p.get("y"), rows=[
+                base.update(margin_v=p["margin_v"], type=it.get("type"), an=p.get("an"), x=p.get("x"), y=p.get("y"), rows=[
                     {"style": r["ly"].style, "role": r["ly"].role, "layer": lidx.get(id(r["ly"]), -1), "chunks": [[t, rt] for t, rt, _, _ in r["chunks"]],
                      "rsize": r["rsize"], "rcolor": r["ly"].annotate.color, "height": r["height"]} for r in p["rows"]])
             out.append(base)
@@ -1265,6 +1265,18 @@ def create_app(token: str | None = None) -> FastAPI:
             raise HTTPException(400, "要给 ids 和 review（ok / todo / flag）")
         _, proj = project_paths(pid)
         EditStore(proj).set_many(list(body["ids"]), {"review": body["review"]})
+        return _edit_result(pid)
+
+    @app.post("/api/projects/{pid}/cues/batch")
+    def batch_edit_cues(pid: str, body: dict = Body(...)):
+        """批量修改多条字幕的排版/属性（位置对齐、排布方向、类型等），算一步撤销。"""
+        ids = list(body.get("ids") or [])
+        raw = body.get("fields") or {}
+        allowed = {k: v for k, v in raw.items() if k in ("align", "pos", "vertical", "type", "show_orig", "review")}
+        if not ids or not allowed:
+            raise HTTPException(400, "要给 ids 和 fields")
+        _, proj = project_paths(pid)
+        EditStore(proj).set_many(ids, allowed)
         return _edit_result(pid)
 
     @app.post("/api/projects/{pid}/unify")

@@ -133,8 +133,11 @@ function useDrag(it: PreviewItem, ctl?: Ctl) {
     if (!node || !sub || !ctlRef.current) return;
     const b = bounds(node, sub);
     const clamp = (v: number) => Math.min(1, Math.max(0, Math.round(v * 1000) / 1000));
+    const an = it.an ?? 2;
+    const ax = an % 3 === 1 ? b.l : an % 3 === 0 ? b.r : (b.l + b.r) / 2;
+    const ay = an >= 7 ? b.t : an >= 4 ? (b.t + b.b) / 2 : b.b;
     savedAt.current = Date.now();
-    ctlRef.current.onMove(it.cue!, [clamp((b.l + b.r) / 2 / b.W), clamp(b.b / b.H)]);
+    ctlRef.current.onMove(it.cue!, [clamp(ax / b.W), clamp(ay / b.H)]);
   };
   const picked = !!ctl && !!it.cue && ctl.picked === it.cue;
   useEffect(() => {
@@ -212,9 +215,14 @@ function Main({ it, preview, k, ctl, hl }: { it: PreviewItem; preview: Preview; 
       </div>
     );
   }
-  // 手动放过位置：底边中点在 (x, y)；否则居中，离底边 margin_v
+  // 手动放过位置或指定了九宫格停靠：按 an（默认 \an2 底边中点）对齐定位；否则居中，离底边 margin_v
+  const an = it.an ?? 2;
+  const tx = an % 3 === 1 ? "0" : an % 3 === 2 ? "-50%" : "-100%";
+  const ty = an <= 3 ? "-100%" : an <= 6 ? "-50%" : "0";
+  const alignItems = an % 3 === 1 ? "flex-start" : an % 3 === 0 ? "flex-end" : "center";
+  const textAlign = an % 3 === 1 ? "left" : an % 3 === 0 ? "right" : "center";
   const at: CSSProperties = it.x != null && it.y != null
-    ? { left: it.x * k, top: it.y * k, right: "auto", transform: `translate(-50%, -100%)${shift(off)}` }
+    ? { left: it.x * k, top: it.y * k, right: "auto", transform: `translate(${tx}, ${ty})${shift(off)}`, alignItems, textAlign }
     : { bottom: (it.margin_v ?? 46) * k, ...(off ? { transform: shift(off).trim() } : {}) };
   return (
     <div {...props} className={`blk ${props.className ?? ""}`} style={at}>

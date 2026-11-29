@@ -22,6 +22,15 @@ const FOLLOW_KEY = "nyasub.followPlay";
 const loadAuto = () => { try { return { on: true, sec: 3, ...JSON.parse(localStorage.getItem(AUTO_KEY) ?? "{}") }; } catch { return { on: true, sec: 3 }; } };
 
 const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
+// ASS 九宫格停靠角与对齐：[an, 按钮文字, 完整说明]
+const ALIGN_PRESETS: [number, string, string][] = [
+  [7, "↖ 左上", "左上角 · 左对齐"],
+  [8, "↑ 中上", "顶部 · 居中"],
+  [9, "↗ 右上", "右上角 · 右对齐"],
+  [1, "↙ 左下", "左下角 · 左对齐"],
+  [2, "↓ 中下", "底部 · 居中"],
+  [3, "↘ 右下", "右下角 · 右对齐"],
+];
 
 // 审校页布局：视频占多少（视频和字幕列表分剩下的高度，扣掉播放控制条、时间轴之后）、要不要显示参考轨，记在本机。
 // 按剩下的高度分而不是按窗口高度：1080p 的窗口扣掉页头、时间轴只剩一半，按窗口算列表就只剩一两行
@@ -137,6 +146,7 @@ export function EditorPage() {
   const player = useRef<PlayerHandle>(null);
   const [time, setTime] = useState(0);
   const [sel, setSel] = useState<string | null>(null);
+  const [multiSel, setMultiSel] = useState<string[]>([]);   // Shift/Ctrl 多选：批量设停靠角 / 对齐
   const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
   const [showBoxes, setShowBoxes] = useState(false);
@@ -150,9 +160,30 @@ export function EditorPage() {
 
   const select = useCallback((id: string, seek = true) => {
     setSel(id);
+    setMultiSel([]);
     const c = cues.find((x) => x.id === id);
     if (c && seek) player.current?.seek(c.start + Math.min(0.5, (c.end - c.start) / 3));
   }, [cues]);
+  const clickRow = useCallback((id: string, e: React.MouseEvent, visible: Cue[]) => {
+    if (e.shiftKey && sel) {
+      const a = visible.findIndex((x) => x.id === sel);
+      const b = visible.findIndex((x) => x.id === id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a <= b ? [a, b] : [b, a];
+        setMultiSel(visible.slice(lo, hi + 1).map((x) => x.id));
+        return;
+      }
+    }
+    if (e.ctrlKey || e.metaKey) {
+      setMultiSel((prev) => {
+        const base = prev.length ? prev : (sel ? [sel] : []);
+        return base.includes(id) ? base.filter((x) => x !== id) : [...base, id];
+      });
+      setSel(id);
+      return;
+    }
+    select(id);
+  }, [sel, select]);
   // 结构修改（拆分 / 合并 / 插入 / 撤销 / 重做）：做完只换掉变了的条目（来源变了才整个重读），选中结果条目
   const edit = useCallback(async (fn: () => Promise<EditResult>, msg?: string) => {
     try {
@@ -503,20 +534,38 @@ export function EditorPage() {
             {unifying ? "统一中…" : "⇄ 统一译法"}</button>
           <button className="btn sm" title="撤销（Ctrl+Z）" disabled={!d.history?.undo} onClick={undo}>↶ 撤销</button>
           <button className="btn sm" title="重做（Ctrl+Y）" disabled={!d.history?.redo} onClick={redo}>↷ 重做</button>
-          <span className="dim">↑↓ / J K 上下条 · ←→ 快退快进 · 空格播放 · [ ] 倍速 · M 标记 · Delete 删除</span>
+          <span className="dim">↑↓ / J K 上下条 · Shift/Ctrl 多选 · 空格播放 · M 标记 · Delete 删除</span>
         </div>
+        {multiSel.length > 1 && (
+          <div className="batchbar">
+            <b>已选 {multiSel.length} 条</b>
+            <span className="dim">批量位置 / 对齐：</span>
+            {ALIGN_PRESETS.map(([an, short, tip]) => (
+              <button key={an} className="btn sm" title={`把选中的 ${multiSel.length} 条字幕全部放到${tip}`}
+                      onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: an, pos: null }), `已将 ${multiSel.length} 条设为${tip}`)}>{short}</button>
+            ))}
+            <button className="btn sm" title="恢复选中字幕为自动位置与居中"
+                    onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: null, pos: null }), `已恢复 ${multiSel.length} 条为自动位置`)}>自动</button>
+            <span className="sp" />
+            <button className="btn sm ghost" onClick={() => setMultiSel([])}>取消多选</button>
+          </div>
+        )}
         <div className="bd">
           <table className="tb"><thead><tr><th /><th>#</th><th>时间</th><th>类型</th><th>来源</th><th>原文</th><th>译文</th><th>问题</th></tr></thead>
             <tbody>
-              {cues.filter(matches).map((c) => (
-                <tr key={c.id} data-id={c.id} className={`${c.id === sel ? "sel" : ""} ${current.has(c.id) ? "cur" : ""} ${c.id === hint ? "hint" : ""} ${c.id === flash ? "flash" : ""}`} onClick={() => select(c.id)}>
-                  <td><span className={`dot ${c.review}`} /></td><td className="dim">{cues.indexOf(c) + 1}</td>
-                  <td className="t">{fmt(c.start)} → {fmt(c.end)}</td><td className="typ">{TYPE_LBL[c.type] ?? c.type}</td>
-                  <td>{c.sources.map((x) => <span key={x} className={`badge b-${x[0]}`} style={{ marginRight: 3 }}>{SRC_LBL[x[0]]}</span>)}</td>
-                  <td className="ja"><Pieces cue={c} text={c.orig.text} /></td><td><Pieces cue={c} text={c.tr[target]?.text ?? ""} /></td>
-                  <td className="fl">{c.flags.map((f) => FLAG_LBL[f] ?? f).join(" · ")}</td>
-                </tr>
-              ))}
+              {(() => {
+                const visible = cues.filter(matches);
+                const multiSet = new Set(multiSel);
+                return visible.map((c) => (
+                  <tr key={c.id} data-id={c.id} className={`${c.id === sel ? "sel" : ""} ${multiSet.has(c.id) ? "multi" : ""} ${current.has(c.id) ? "cur" : ""} ${c.id === hint ? "hint" : ""} ${c.id === flash ? "flash" : ""}`} onClick={(e) => clickRow(c.id, e, visible)}>
+                    <td><span className={`dot ${c.review}`} /></td><td className="dim">{cues.indexOf(c) + 1}</td>
+                    <td className="t">{fmt(c.start)} → {fmt(c.end)}</td><td className="typ">{TYPE_LBL[c.type] ?? c.type}</td>
+                    <td>{c.sources.map((x) => <span key={x} className={`badge b-${x[0]}`} style={{ marginRight: 3 }}>{SRC_LBL[x[0]]}</span>)}</td>
+                    <td className="ja"><Pieces cue={c} text={c.orig.text} /></td><td><Pieces cue={c} text={c.tr[target]?.text ?? ""} /></td>
+                    <td className="fl">{c.flags.map((f) => FLAG_LBL[f] ?? f).join(" · ")}</td>
+                  </tr>
+                ));
+              })()}
             </tbody></table>
         </div>
       </div>
@@ -654,9 +703,41 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
             {Object.entries(TYPE_LBL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
           <span className="lbl">画面位置</span>
-          {cue.pos
-            ? <div className="row">已手动放置<span className="sp" /><button className="btn sm" onClick={() => patch({ pos: null }, "已恢复自动位置")}>恢复自动</button></div>
-            : <span className="dim" style={{ fontSize: 12 }}>自动（可以在视频上直接拖动这条字幕）</span>}
+          <div>
+            <div className="aligngrid">
+              {ALIGN_PRESETS.map(([an, short, tip]) => (
+                <button key={an} className={`btn sm${!cue.pos && cue.align === an ? " pri" : ""}`} title={tip}
+                        onClick={() => patch({ align: an, pos: null }, `已放到${tip}`)}>{short}</button>
+              ))}
+            </div>
+            <div className="row" style={{ marginTop: 4 }}>
+              {cue.pos ? (
+                <>
+                  <span className="dim" style={{ fontSize: 11.5 }}>已拖动，对齐：</span>
+                  {([[1, "左"], [2, "中"], [3, "右"]] as [number, string][]).map(([col, lbl]) => {
+                    const curAn = cue.align ?? 2;
+                    const rowBase = curAn >= 7 ? 6 : curAn >= 4 ? 3 : 0;
+                    const nextAn = rowBase + col;
+                    const on = ((curAn - 1) % 3) + 1 === col;
+                    return (
+                      <button key={col} className={`btn sm${on ? " pri" : ""}`}
+                              onClick={() => patch({ align: nextAn }, `已改为${lbl}对齐`)}>{lbl}</button>
+                    );
+                  })}
+                  <span className="sp" />
+                  <button className="btn sm" onClick={() => patch({ pos: null, align: null }, "已恢复自动位置")}>自动</button>
+                </>
+              ) : cue.align ? (
+                <>
+                  <span className="dim" style={{ fontSize: 11.5 }}>也可直接在视频上拖动微调</span>
+                  <span className="sp" />
+                  <button className="btn sm" onClick={() => patch({ align: null, pos: null }, "已恢复自动位置")}>恢复自动</button>
+                </>
+              ) : (
+                <span className="dim" style={{ fontSize: 11.5 }}>自动（点上方停靠角，或在视频上拖动）</span>
+              )}
+            </div>
+          </div>
           {!["info", "name", "title"].includes(cue.type) && (() => {
             // 原文要不要显示：默认画面上已经有这句硬字幕时不显示；审校时可以强制显示 / 不显示
             const onSegs = (cue.parts_onscreen ?? []).flatMap((on, i) => (on ? [i + 1] : []));

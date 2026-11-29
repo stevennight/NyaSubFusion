@@ -52,6 +52,7 @@ export interface Cue {
   show_orig?: "on" | "off" | null;  // 手动指定原文显示 / 不显示（null = 自动）
   near?: [number, number, number, number] | null;  // 台词 / 旁白跟着画面上哪块字显示（那块字的框）；null = 底部
   vertical?: boolean | null;                       // 手动指定竖排 / 横排（null = 自动）
+  align?: number | null;                           // 手动指定九宫格停靠 / 对齐（1-3 底部左中右，7-9 顶部左中右；null = 自动）
   parts_type?: (string | null)[] | null;        // 每段单独的类型（null = 跟随整条）
   parts_show?: ("on" | "off" | null)[] | null;  // 每段单独指定原文显示 / 不显示
 }

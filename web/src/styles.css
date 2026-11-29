@@ -541,3 +541,8 @@ table.tb { width: 100%; border-collapse: collapse }
 .mp-badges { display: flex; align-items: center; gap: 4px; flex-shrink: 0 }
 .mp-tag { font-size: 10.5px; color: var(--tx2); background: var(--bg2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px }
 .mp-tag.def { color: var(--ok); border-color: rgba(74, 222, 128, .4) }
+.tb tr.multi { background: #b49cff1c }
+.tb tr.sel.multi { background: #ff7aa824 }
+.batchbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; background: #262238; border-bottom: 1px solid var(--line2); font-size: 12px }
+.aligngrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px }
+.aligngrid .btn { justify-content: center; padding: 3px 4px; font-size: 11.5px }
