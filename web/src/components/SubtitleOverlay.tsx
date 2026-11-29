@@ -133,7 +133,8 @@ function useDrag(it: PreviewItem, ctl?: Ctl) {
     if (!node || !sub || !ctlRef.current) return;
     const b = bounds(node, sub);
     const clamp = (v: number) => Math.min(1, Math.max(0, Math.round(v * 1000) / 1000));
-    const an = it.an ?? 2;
+    // 后端还原 pos 时按 cue.align ?? 2（而非自动避让 / 竖排渲染用的 it.an），保存锚点必须与后端一致
+    const an = it.align ?? 2;
     const ax = an % 3 === 1 ? b.l : an % 3 === 0 ? b.r : (b.l + b.r) / 2;
     const ay = an >= 7 ? b.t : an >= 4 ? (b.t + b.b) / 2 : b.b;
     savedAt.current = Date.now();

@@ -99,7 +99,7 @@ export interface PreviewItem {
   kind: "main" | "info"; start: number; end: number; sources: string[];
   margin_v?: number; rows?: PreviewRow[]; type?: string;
   style?: string; lines?: string[]; top?: boolean; an?: number; x?: number | null; y?: number | null;
-  cue?: string; moved?: boolean;   // 属于哪条字幕；是不是手动拖过位置
+  cue?: string; moved?: boolean; align?: number | null;   // 属于哪条字幕；是不是手动拖过位置；手动指定的对齐锚点
   vbox?: [number, number, number, number];   // 竖排说明译文：整块的左、上、宽、高
   vchars?: [number, number, string][];       // 竖排说明译文：每个字的中心和字
 }

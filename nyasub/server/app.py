@@ -1198,7 +1198,7 @@ def create_app(token: str | None = None) -> FastAPI:
         for p in placed:
             it = p["item"]
             base = {"kind": p["kind"], "start": it["start"], "end": it["end"], "sources": it.get("sources", []),
-                    "cue": it.get("cue"), "moved": bool(it.get("pos"))}
+                    "cue": it.get("cue"), "moved": bool(it.get("pos")), "align": it.get("align")}
             if p["kind"] == "info":
                 base.update(style=prof.info_style, lines=[layout.plain(l) for l in it["layers"][0][2]],
                             top=bool(p.get("top")), an=p.get("an"), x=p.get("x"), y=p.get("y"),
