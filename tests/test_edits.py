@@ -89,3 +89,49 @@ def test_next_insert_id_and_duplicate_insert_healing():
     out = edits.apply([], {"ops": dup_ops}, "ja")
     assert [c["id"] for c in out] == ["u1", "u1_2"]
     assert [c["sources"] for c in out] == [["a1"], ["a2"]]
+
+
+def test_retranslate_batch_uses_full_context(tmp_path, monkeypatch):
+    """整批重译复用节目背景、剧情概要、术语表、前后文和可选参考歌词，并按原 id 返回。"""
+    from nyasub.core.config import Config
+    from nyasub.llm import client as llm_client, translate
+
+    captured = {}
+
+    class FakeLLM:
+        def __init__(self, cfg, cache_dir=None, no_cache=False):
+            captured["no_cache"] = no_cache
+
+        def chat_json(self, system, user):
+            captured["system"] = system
+            captured["user"] = user
+            return {"items": [
+                {"id": "u2", "tr": "雨点轻叩街巷"},
+                {"id": "u3", "tr": "骤雨引来阵阵喧闹"},
+            ]}
+
+    monkeypatch.setattr(llm_client, "LLM", FakeLLM)
+    cfg = Config()
+    cfg.project.context = "新日本风土记：水都新潟"
+    cfg.project.synopsis = "介绍新潟卷町的鲷鱼灯车"
+    cues = [
+        {"id": "q1", "start": 1.0, "end": 3.0, "type": "narration",
+         "orig": {"lang": "ja", "text": "前文の語り"}, "tr": {"zh-Hans": {"text": "前文旁白"}}},
+        {"id": "u2", "start": 10.0, "end": 15.0, "type": "song",
+         "orig": {"lang": "ja", "text": "コツンと街を打つ"}, "tr": {"zh-Hans": {"text": "旧译1"}}},
+        {"id": "u3", "start": 16.0, "end": 21.0, "type": "song",
+         "orig": {"lang": "ja", "text": "夕立にざわめく"}, "tr": {"zh-Hans": {"text": "旧译2"}}},
+        {"id": "q2", "start": 25.0, "end": 28.0, "type": "dialogue",
+         "orig": {"lang": "ja", "text": "後文の台詞"}, "tr": {"zh-Hans": {"text": "后文台词"}}},
+    ]
+    terms = [{"src": "鯛車", "tr": "鲷鱼灯车"}]
+    got = translate.retranslate_batch(
+        cfg, tmp_path, cues, ["u2", "u3"], "ja", "zh-Hans", terms,
+        summary="本集介绍水都新潟", instruction="插曲 WONK《Umbrella》",
+    )
+    assert got == {"u2": "雨点轻叩街巷", "u3": "骤雨引来阵阵喧闹"}
+    assert captured["no_cache"] is True
+    assert "水都新潟" in captured["system"] and "鲷鱼灯车" in captured["system"]
+    assert "歌曲/插曲歌词" in captured["system"]
+    assert "前文旁白" in captured["user"] and "后文台词" in captured["user"]
+    assert "鲷鱼灯车" in captured["user"] and "Umbrella" in captured["user"]

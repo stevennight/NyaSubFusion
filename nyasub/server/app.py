@@ -1462,7 +1462,7 @@ def create_app(token: str | None = None) -> FastAPI:
         out, note = {}, None
         for tgt in (lang.canonical(t) for t in run.cfg.project.targets):
             try:
-                alts = do(run.cfg, run.proj / "llm_cache", cue, ctx[max(0, i - 3): i + 4], run.src, tgt, terms, hint,
+                alts = do(run.cfg, run.proj / "llm_cache", cue, ctx[max(0, i - 5): i + 5], run.src, tgt, terms, hint,
                           sources, orig_edited=edited)
                 if alts and alts[0].get("tr"):
                     out[tgt] = alts[0]
@@ -1731,6 +1731,43 @@ def create_app(token: str | None = None) -> FastAPI:
                   body.get("instruction", ""), [items[x] for x in cues[i].get("sources", []) if x in items],
                   orig_edited=edited)
         return {"alts": alts, "lang": tgt}
+
+    @app.post("/api/projects/{pid}/cues/retranslate_batch")
+    def retranslate_batch_cues(pid: str, body: dict = Body(default={})):
+        """整批重译多条字幕（复用整部翻译的节目信息、术语表、前后文和排版规则），算一步撤销。"""
+        from ..llm.translate import retranslate_batch as do_batch
+
+        ids = list(body.get("ids") or [])
+        if not ids:
+            raise HTTPException(400, "要先选中要重译的字幕")
+        run = make_run(pid)
+        run.load_state()
+        if run.cfg.llm_mode() != "api":
+            raise HTTPException(400, "没有配置大模型接口，不能整批重译")
+        cues, _, _, _ = run.render_context()
+        new_type = body.get("type") or None
+        if new_type:
+            want = set(ids)
+            cues = [{**c, "type": new_type} if c["id"] in want else c for c in cues]
+        tr_stage = run.results.get("translate") or {}
+        gl_file = load_json(run.proj / "glossary.json")
+        terms = (gl_file or tr_stage.get("glossary") or {}).get("terms", [])
+        summary = tr_stage.get("summary") or ""
+        instruction = body.get("instruction") or ""
+        targets = [lang.canonical(body["lang"])] if body.get("lang") else [lang.canonical(t) for t in run.cfg.project.targets]
+        updates = {}
+        for tgt in targets:
+            got = do_batch(run.cfg, run.proj / "llm_cache", cues, ids, run.src, tgt, terms,
+                           summary=summary, instruction=instruction)
+            for cid, tr_text in got.items():
+                cur = updates.setdefault(cid, {"tr": {}})
+                cur["tr"][tgt] = tr_text
+                if new_type:
+                    cur["type"] = new_type
+        if not updates:
+            raise HTTPException(500, "大模型没有返回有效译文，请重试")
+        EditStore(run.proj).set_each(updates)
+        return {**_edit_result(pid), "updated": len(updates)}
 
     @app.post("/api/projects/{pid}/export")
     def export(pid: str, body: dict = Body(default={})):

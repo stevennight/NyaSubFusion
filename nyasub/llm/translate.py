@@ -981,7 +981,8 @@ def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruc
     src, tgt = lang.get(src_code), lang.get(tgt_code)
     cur_orig = cue["orig"]["text"]
     cur_tr = cue.get("tr", {}).get(tgt_code, {}).get("text", "")
-    system = (f"你是资深{src.name}→{tgt.name}影视字幕译者兼校对。节目信息：{cfg.project.context or '（未提供）'}\n"
+    bg = prompts._background(cfg.project.context, cfg.project.synopsis)
+    system = (f"你是资深{src.name}→{tgt.name}影视字幕译者兼校对。{bg}\n"
               f"给你一条字幕的原文、当前分段和译文、它的来源（原来的字幕 / 画面字 / 语音，带时间）和前后文，"
               f"请给出 3 个不同的{tgt.name}译文候选，按推荐程度排序。\n"
               "分段：一条字幕可以用“｜”分成几屏依次显示。当前分段合理就保持；不合理就重新分。"
@@ -1028,3 +1029,82 @@ def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruc
                 o, t = segments.unbar(o, src_code), segments.unbar(t, tgt_code)
         out.append({"orig": o, "tr": t})
     return out[:3]
+
+
+def retranslate_batch(cfg, cache_dir, all_cues, target_ids, src_code, tgt_code, terms,
+                      summary="", instruction="", batch_size=40):
+    """整批重译选中的多条字幕（台词、旁白、插曲歌词均适用）：
+    复用整部翻译的完整上下文（节目信息、剧情概要、术语表、目标语言排版规范、前后文已翻字幕），
+    把选中的所有条目作为一个连贯整体发给大模型统一翻译，按原 id 逐条返回 {cid: tr}。"""
+    from ..core import segments
+    from .client import LLM
+
+    want = set(target_ids)
+    ordered = sorted(all_cues, key=lambda c: (c["start"], c["end"]))
+    idxs = [i for i, c in enumerate(ordered) if c["id"] in want and (c.get("orig") or {}).get("text", "").strip()]
+    if not idxs:
+        return {}
+    llm = LLM(cfg, cache_dir=cache_dir, no_cache=True)
+    src, tgt = lang.get(src_code), lang.get(tgt_code)
+    tgt_opts = cfg.render.lang_options.get(tgt_code, {})
+    bg = prompts._background(cfg.project.context, cfg.project.synopsis)
+    has_song = any(ordered[i].get("type") == "song" for i in idxs)
+    song_note = (
+        "- 选中内容包含歌曲/插曲歌词：请先通读整段歌词再翻译，理清跨行的修饰关系和完整句意，"
+        "译文保留抒情节奏与上下连贯，不要逐句孤立直译；每条仍与对应原文行对齐。\n"
+        if has_song else ""
+    )
+    system = (
+        f"你是资深{src.name}→{tgt.name}影视字幕译者。{bg}\n"
+        f"你会收到一段按时间顺序排列的{src.name}字幕（带类型），以及前后的已翻字幕作衔接参考。"
+        f"请将「待重译字幕」作为一个整体通读理解后，逐条输出流畅、连贯的{tgt.name}译文。\n"
+        '输出 JSON：{"items": [{"id": "q12", "tr": "译文"}]}，待重译的每个 id 都必须出现且只出现一次，不能合并或漏掉。\n'
+        "- 跨行句意：如果一句话或一段歌词横跨相邻几条字幕，先理解整句意思再拆分到各条，"
+        "确保前后衔接自然、上下通顺，不要每条各自孤立直译。\n"
+        f"{song_note}"
+        "- 原文里的“｜”是分屏标记：译文必须用“｜”分成同样多段，每段主要信息一一对应；原文没有“｜”的译文也不要加“｜”。\n"
+        "- 原文里的“ / ”是换行：译文只在这些地方或一行放不下时才换行（JSON 里写作 \\n），不要写“ / ”。\n"
+        "- 人名、地名、专有名词、动植物和食物名称严格按术语表统一。\n"
+        f"{prompts.SUBTITLE_FLOW_RULES}\n"
+        f"- {tgt.prompt_target_rules(tgt_opts)}"
+    )
+    gl_text = prompts.glossary_text(terms)
+    flat = lambda t: (t or "").replace("\n", " / ")
+    out = {}
+    for k in range(0, len(idxs), batch_size):
+        group_idx = idxs[k:k + batch_size]
+        lo, hi = group_idx[0], group_idx[-1]
+        before = [ordered[j] for j in range(max(0, lo - 6), lo)]
+        after = [ordered[j] for j in range(hi + 1, min(len(ordered), hi + 5))]
+        parts = []
+        if summary:
+            parts.append(f"## 本集概要\n{summary}")
+        parts.append(f"## 术语表\n{gl_text}")
+        if before:
+            parts.append("## 前文（已翻译，仅供衔接参考，不要输出）\n" + "\n".join(
+                f"{flat(c['orig']['text'])} → {flat(out.get(c['id']) or c.get('tr', {}).get(tgt_code, {}).get('text', ''))}"
+                for c in before))
+        parts.append("## 待重译字幕（请整体理解后逐条输出）\n" + "\n".join(prompts.cue_line(ordered[j]) for j in group_idx))
+        if after:
+            parts.append("## 后文（已翻译，仅供衔接参考，不要输出）\n" + "\n".join(
+                f"{flat(c['orig']['text'])} → {flat(c.get('tr', {}).get(tgt_code, {}).get('text', ''))}"
+                for c in after))
+        if instruction and instruction.strip():
+            parts.append(f"## 额外要求 / 参考资料\n{instruction.strip()}")
+        parts.append("请按要求输出 JSON。")
+        res = llm.chat_json(system, "\n\n".join(parts))
+        got = {str(x.get("id")): (x.get("tr") or "").strip().replace(" / ", "\n")
+               for x in (res.get("items") or []) if isinstance(x, dict)}
+        for j in group_idx:
+            c = ordered[j]
+            tr = got.get(c["id"])
+            if not tr:
+                continue
+            orig_n = len(segments.pieces(c["orig"]["text"]))
+            if orig_n <= 1:
+                tr = segments.unbar(tr, tgt_code)
+            elif len(segments.pieces(tr)) != orig_n:
+                reconciled = segments.reconcile(c["orig"]["text"], {tgt_code: tr})
+                tr = reconciled[tgt_code] if reconciled else segments.unbar(tr, tgt_code)
+            out[c["id"]] = tr
+    return out

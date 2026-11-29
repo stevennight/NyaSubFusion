@@ -146,7 +146,11 @@ export function EditorPage() {
   const player = useRef<PlayerHandle>(null);
   const [time, setTime] = useState(0);
   const [sel, setSel] = useState<string | null>(null);
-  const [multiSel, setMultiSel] = useState<string[]>([]);   // Shift/Ctrl 多选：批量设停靠角 / 对齐
+  const [multiSel, setMultiSel] = useState<string[]>([]);   // Shift/Ctrl 多选：批量设停靠角 / 类型 / 整批重译
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchNoteOpen, setBatchNoteOpen] = useState(false);
+  const [batchNote, setBatchNote] = useState("");
+  const [addingCount, setAddingCount] = useState(0);        // 正在通过时间轴新建/翻译中的条数（展示加载提示）
   const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
   const [showBoxes, setShowBoxes] = useState(false);
@@ -455,9 +459,11 @@ export function EditorPage() {
                 onCueCut={(id, t) => edit(() => api.cuePieces(s.pid!, id, { action: "cut", t }), "已分成两段")}
                 onSourceCue={(c: Candidate) => {
                   const got: { note?: string | null }[] = [];
-                  s.toast(`正在以 ${c.id} 新建字幕（翻译要几秒）…`);
+                  setAddingCount((n) => n + 1);
+                  s.toast(`正在以 ${c.id} 新建字幕（携带全集术语与前后文翻译中）…`);
                   edit(async () => { const r = await api.cueFromSource(s.pid!, c.id); got.push(r); return r; })
-                    .then(() => got[0] && s.toast(got[0].note ? `已新建字幕；${got[0].note}` : `已新建字幕并翻译：${c.text.replace(/\n/g, " ")}`));
+                    .then(() => got[0] && s.toast(got[0].note ? `已新建字幕；${got[0].note}` : `已新建字幕并翻译：${c.text.replace(/\n/g, " ")}`))
+                    .finally(() => setAddingCount((n) => Math.max(0, n - 1)));
                 }}
                 onSourceAttach={(c: Candidate, id: string, replace?: boolean) => {
                   const got: { note?: string | null }[] = [];
@@ -534,21 +540,61 @@ export function EditorPage() {
             {unifying ? "统一中…" : "⇄ 统一译法"}</button>
           <button className="btn sm" title="撤销（Ctrl+Z）" disabled={!d.history?.undo} onClick={undo}>↶ 撤销</button>
           <button className="btn sm" title="重做（Ctrl+Y）" disabled={!d.history?.redo} onClick={redo}>↷ 重做</button>
+          {addingCount > 0 && <span className="chip acc">⏳ 新建翻译中 ({addingCount})…</span>}
           <span className="dim">↑↓ / J K 上下条 · Shift/Ctrl 多选 · 空格播放 · M 标记 · Delete 删除</span>
         </div>
         {multiSel.length > 1 && (
-          <div className="batchbar">
-            <b>已选 {multiSel.length} 条</b>
-            <span className="dim">批量位置 / 对齐：</span>
-            {ALIGN_PRESETS.map(([an, short, tip]) => (
-              <button key={an} className="btn sm" title={`把选中的 ${multiSel.length} 条字幕全部放到${tip}`}
-                      onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: an, pos: null }), `已将 ${multiSel.length} 条设为${tip}`)}>{short}</button>
-            ))}
-            <button className="btn sm" title="恢复选中字幕为自动位置与居中"
-                    onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: null, pos: null }), `已恢复 ${multiSel.length} 条为自动位置`)}>自动</button>
-            <span className="sp" />
-            <button className="btn sm ghost" onClick={() => setMultiSel([])}>取消多选</button>
-          </div>
+          <>
+            <div className="batchbar">
+              <b>已选 {multiSel.length} 条</b>
+              <select className="inp" style={{ width: "auto", padding: "2px 6px", fontSize: 12 }} value="" disabled={batchBusy}
+                      title="把选中的所有字幕一键改成同一类型（如歌曲 / 旁白 / 台词）"
+                      onChange={(e) => {
+                        const t = e.target.value;
+                        if (t) edit(() => api.batchEditCues(s.pid!, multiSel, { type: t }), `已将 ${multiSel.length} 条改为${TYPE_LBL[t] ?? t}`);
+                      }}>
+                <option value="">改类型为…</option>
+                {Object.entries(TYPE_LBL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+              <button className={`btn sm${batchNoteOpen ? " pri" : ""}`} disabled={batchBusy}
+                      title="按整部翻译的完整上下文（术语表、前后文、剧情概要、排版规则）把选中的多条作为一个整体通读重译；可附参考歌词或翻译要求"
+                      onClick={() => setBatchNoteOpen((v) => !v)}>
+                {batchBusy ? `⏳ 整批重译中 (${multiSel.length} 条)…` : "✨ 整批重译"}
+              </button>
+              <span className="dim">位置：</span>
+              {ALIGN_PRESETS.map(([an, short, tip]) => (
+                <button key={an} className="btn sm" disabled={batchBusy} title={`把选中的 ${multiSel.length} 条字幕全部放到${tip}`}
+                        onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: an, pos: null }), `已将 ${multiSel.length} 条设为${tip}`)}>{short}</button>
+              ))}
+              <button className="btn sm" disabled={batchBusy} title="恢复选中字幕为自动位置与居中"
+                      onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: null, pos: null }), `已恢复 ${multiSel.length} 条为自动位置`)}>自动</button>
+              <span className="sp" />
+              <button className="btn sm ghost" disabled={batchBusy} onClick={() => { setMultiSel([]); setBatchNoteOpen(false); }}>取消多选</button>
+            </div>
+            {batchNoteOpen && (
+              <div className="batchnote">
+                <textarea className="inp" rows={2} disabled={batchBusy} value={batchNote} onChange={(e) => setBatchNote(e.target.value)}
+                          placeholder="可选：补充说明、歌名或完整参考歌词（留空则直接携带本集术语表、剧情概要和前后文整体重译）" />
+                <div className="row" style={{ gap: 6 }}>
+                  <button className="btn sm pri" disabled={batchBusy} onClick={async () => {
+                    if (!s.pid) return;
+                    setBatchBusy(true);
+                    s.toast(`正在整批重译 ${multiSel.length} 条（携带全集术语与前后文，请稍候）…`);
+                    try {
+                      const r = await api.retranslateBatch(s.pid, multiSel, { instruction: batchNote.trim() || undefined });
+                      await s.applyEdit(r);
+                      setBatchNoteOpen(false);
+                      setBatchNote("");
+                      s.toast(`已完成 ${r.updated} 条整批重译（Ctrl+Z 可整批撤销）`);
+                    } catch (e) { s.setError((e as Error).message); }
+                    finally { setBatchBusy(false); }
+                  }}>{batchBusy ? `⏳ 正在重译 ${multiSel.length} 条…` : `开始整批重译 (${multiSel.length} 条)`}</button>
+                  <button className="btn sm ghost" disabled={batchBusy} onClick={() => setBatchNoteOpen(false)}>收起</button>
+                  {batchBusy && <span className="dim" style={{ fontSize: 12 }}>正在请求大模型并同步注音，通常需要 5–15 秒…</span>}
+                </div>
+              </div>
+            )}
+          </>
         )}
         <div className="bd">
           <table className="tb"><thead><tr><th /><th>#</th><th>时间</th><th>类型</th><th>来源</th><th>原文</th><th>译文</th><th>问题</th></tr></thead>

@@ -74,6 +74,8 @@ export const api = {
     call<{ saved: string }>(`/api/projects/${pid}/readings`, json("POST", body)),
   retranslate: (pid: string, cid: string, body: { instruction?: string; lang?: string }) =>
     call<{ alts: { orig: string; tr: string }[]; lang: string }>(`/api/projects/${pid}/cues/${cid}/retranslate`, json("POST", body)),
+  retranslateBatch: (pid: string, ids: string[], body: { instruction?: string; type?: string; lang?: string } = {}) =>
+    call<EditResult & { updated: number }>(`/api/projects/${pid}/cues/retranslate_batch`, json("POST", { ids, ...body })),
   export: (pid: string, profiles?: string[]) => call<{ files: string[]; dir: string }>(`/api/projects/${pid}/export`, json("POST", { profiles })),
   exportBroadcast: (pid: string) =>
     call<{ started: boolean; file: string; queued: Queued | null }>(`/api/projects/${pid}/export_broadcast`, json("POST", {})),
