@@ -1,7 +1,7 @@
 // 全局状态：当前项目、数据、配置、运行中的实时事件。
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, subscribe } from "./api";
-import type { Cfg, ConfigState, CuePatch, LangInfo, LiveEvent, LogLine, Progress, ProjectData, ProjectSummary, Queued, StageStatus } from "./types";
+import type { Cfg, ConfigState, CuePatch, LangInfo, LiveEvent, LogLine, PlanItem, Progress, ProjectData, ProjectSummary, Queued, StageStatus } from "./types";
 
 interface Store {
   pid: string | null;
@@ -24,6 +24,7 @@ interface Store {
   /** 改字幕之后：只换掉变了的字幕和注音（不重读整集几 MB 的数据）；来源变了、或者没有 patch 就整个重读 */
   applyEdit: (r: { patch?: CuePatch } | null | undefined) => Promise<void>;
   setConfig: (project: Cfg) => Promise<void>;
+  syncConfig: (config: ConfigState, plan?: PlanItem[], bumpVersion?: boolean) => void;
   run: (body?: { until?: string; redo?: string[]; translate?: string }) => Promise<void>;
   exportVideo: (mode: "mux" | "burn" | "broadcast", profiles?: string[]) => Promise<void>;   // broadcast：只输出广播字幕原样
   cancel: () => Promise<void>;
@@ -194,6 +195,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
   }, [pid, reload]);
 
+  const syncConfig = useCallback((config: ConfigState, plan?: PlanItem[], bumpVersion = false) => {
+    setCfg(config);
+    if (plan) setSummary((s) => (s ? { ...s, plan } : s));
+    if (bumpVersion) setVersion((v) => v + 1);
+  }, []);
   const saveConfig = useCallback(async (body: { project?: Cfg; series?: Cfg }) => {
     if (!pid) return;
     const r = await api.putConfig(pid, body);
@@ -240,7 +246,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<Store>(() => ({
     pid, summary, data, config, langs, logs, stageProg, live, liveSec, running, queued, progress, version, appVersion, error,
-    open, reload, applyEdit, setConfig, run, exportVideo, cancel, bump, setError, toast, toastMsg, toastAction, runOpts, setRunOpts,
+    open, reload, applyEdit, setConfig, syncConfig, run, exportVideo, cancel, bump, setError, toast, toastMsg, toastAction, runOpts, setRunOpts,
   }), [pid, summary, data, config, langs, logs, stageProg, live, liveSec, running, queued, progress, version, appVersion, error, open, reload, applyEdit, setConfig, run, exportVideo, cancel, bump, toast, toastMsg, toastAction, runOpts, setRunOpts]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

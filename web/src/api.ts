@@ -111,7 +111,7 @@ export const api = {
   // 这一集的模板（作品默认设置 / 建它时选的预设），以及和模板不一样的项
   template: (pid: string) => call<TemplateInfo>(`/api/projects/${pid}/template`),
   applyTemplate: (pid: string, keys: string[][], to: "episode" | "template") =>
-    call<{ config: ConfigState; plan: PlanItem[] }>(`/api/projects/${pid}/template/apply`, json("POST", { keys, to })),
+    call<{ config: ConfigState; plan?: PlanItem[] }>(`/api/projects/${pid}/template/apply`, json("POST", { keys, to })),
   restoreLastRun: (pid: string) => call<{ config: ConfigState; plan: PlanItem[] }>(`/api/projects/${pid}/config/last_run`, { method: "POST" }),
   seriesDoc: (name: string) => call<SeriesDoc>(`/api/series/${encodeURIComponent(name)}`),
   putSeries: (name: string, raw: Cfg) => call<SeriesDoc>(`/api/series/${encodeURIComponent(name)}`, json("PUT", { raw })),

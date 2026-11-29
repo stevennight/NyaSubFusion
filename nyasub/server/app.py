@@ -333,6 +333,41 @@ def create_app(token: str | None = None) -> FastAPI:
         opts = pipeline.Options(until=until, redo=set(redo), translate=translate, workdir=p.get("workdir"))
         return pipeline.Run(p["video"], cfg, opts, files)
 
+    _probe_locks_guard = threading.Lock()
+    _probe_locks: dict[str, threading.Lock] = {}
+
+    def _probe_cached(proj: ProjectDir, video: str):
+        """缓存未运行项目前的临时媒体探测结果（按文件大小 + 修改时间失效），避免 10GB m2ts 每次打开 / 刷新重复扫 20+ 秒，
+        并发请求（/projects、/project、/media/info）也只探测一次。"""
+        from ..sources import media
+
+        vp = Path(video)
+        try:
+            st = vp.stat()
+            sig = f"{st.st_size}:{int(st.st_mtime)}"
+        except OSError:
+            sig = ""
+        cache_file = proj.media("probe_cache.json")
+        if sig:
+            rec = load_json(cache_file)
+            if isinstance(rec, dict) and rec.get("key") == sig and isinstance(rec.get("meta"), dict):
+                return rec["meta"]
+        lock_key = os.path.normcase(os.path.abspath(str(cache_file)))
+        with _probe_locks_guard:
+            lk = _probe_locks.setdefault(lock_key, threading.Lock())
+        with lk:
+            if sig:
+                rec = load_json(cache_file)
+                if isinstance(rec, dict) and rec.get("key") == sig and isinstance(rec.get("meta"), dict):
+                    return rec["meta"]
+            info = media.probe(video)
+            if sig and isinstance(info, dict):
+                try:
+                    save_json(cache_file, {"key": sig, "meta": info})
+                except OSError:
+                    pass
+            return info
+
     def summary(pid):
         p, proj = project_paths(pid)
         run = make_run(pid)
@@ -340,9 +375,9 @@ def create_app(token: str | None = None) -> FastAPI:
         from ..sources import media
 
         meta = run.results.get("probe")
-        if not meta:  # 还没运行过：临时探测一次（ffprobe 很快），新项目也能马上框选识别区域、预览视频
+        if not meta:  # 还没运行过：探测一次并按文件指纹缓存到 media/probe_cache.json
             try:
-                meta = media.probe(p["video"])
+                meta = _probe_cached(proj, p["video"])
             except Exception:
                 meta = None
         playable = media.browser_playable(p["video"], meta) if meta else None
@@ -618,7 +653,7 @@ def create_app(token: str | None = None) -> FastAPI:
         out["configured"] = (proj / "project.toml").exists()
         if not out["configured"]:
             try:
-                info = media.probe(entry["video"])
+                info = _probe_cached(ProjectDir(entry["video"], entry.get("workdir")), entry["video"])
                 out["probe"] = {"duration": info["duration"], "video": info.get("video"), "has_audio": info.get("has_audio"),
                                 "subtitles": info.get("subtitles"), "arib_ttml": bool(info.get("data_streams")),
                                 "external_subs": make_run(entry["id"]).external_subs()}  # 跳过本工具以前的输出
@@ -949,7 +984,7 @@ def create_app(token: str | None = None) -> FastAPI:
             else:
                 _owned(raw)
                 presets.save_user(t["name"], raw)
-            return {"config": get_config(pid), "plan": get_plan(pid)}
+            return {"config": get_config(pid)}
         raise HTTPException(400, "to 只能是 episode / template")
 
     @app.post("/api/projects/{pid}/config/last_run")
@@ -2190,7 +2225,7 @@ def create_app(token: str | None = None) -> FastAPI:
         p, proj = project_paths(pid)
         info = load_json(proj.stage("probe.json"))
         if info is None:
-            info = media.probe(p["video"])
+            info = _probe_cached(proj, p["video"])
         return p, proj, info
 
     @app.get("/api/projects/{pid}/media/video")

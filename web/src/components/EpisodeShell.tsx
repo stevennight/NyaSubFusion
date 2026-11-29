@@ -43,11 +43,12 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
   const applyTemplate = useCallback(async (keys: string[][], to: "episode" | "template") => {
     if (!s.pid) return;
     try {
-      await api.applyTemplate(s.pid, keys, to);
-      await s.reload();
+      const r = await api.applyTemplate(s.pid, keys, to);
+      s.syncConfig(r.config, r.plan, to === "episode");
+      api.template(s.pid).then(setTemplate).catch(() => setTemplate(null));
       if (to === "episode") setEpoch((n) => n + 1);
     } catch (e) { s.setError((e as Error).message); }
-  }, [s.pid, s.reload, s.setError]);
+  }, [s.pid, s.syncConfig, s.setError]);
   // 这一集的设置：处理页、输出页编辑的就是这一份
   const doc = useMemo<ConfigDoc | null>(() => (s.config ? {
     kind: "episode", title: s.summary?.name ?? "", raw: s.config.project, effective: s.config.effective,
