@@ -13,11 +13,24 @@
 每次修改前把旧内容压进 edits_history.json，用来撤销 / 重做（最多 100 步）。
 """
 import copy
+import os
+import threading
 
 from .. import lang
 from .store import load_json, save_json
 
 HISTORY_MAX = 100
+_STORE_LOCKS_GUARD = threading.Lock()
+_STORE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _lock_for(path):
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _STORE_LOCKS_GUARD:
+        lk = _STORE_LOCKS.get(key)
+        if lk is None:
+            lk = _STORE_LOCKS[key] = threading.RLock()
+        return lk
 
 
 def normalize(edits):
@@ -123,7 +136,14 @@ def _insert(cues, op, src_lang):
     # keep：新建的时候来源就已经用在别的字幕里了（用户特意另建一条），照样插
     if op.get("sources") and not op.get("keep") and any(set(op["sources"]) & set(c.get("sources", [])) for c in cues):
         return cues
-    cue = {"id": op["id"], "start": op["start"], "end": op["end"], "type": op.get("type", "dialogue"),
+    cid = op["id"]
+    used = {c["id"] for c in cues}
+    if cid in used:  # 兼容历史并发写入产生的重复 id，自动顺延避免前端无法选中
+        k = 2
+        while f"{cid}_{k}" in used:
+            k += 1
+        cid = f"{cid}_{k}"
+    cue = {"id": cid, "start": op["start"], "end": op["end"], "type": op.get("type", "dialogue"),
            "sources": list(op.get("sources") or []), "onscreen": bool(op.get("onscreen")),
            "orig": {"lang": src_lang, "text": op.get("orig", "")},
            "tr": {k: {"text": v} for k, v in (op.get("tr") or {}).items()}, "flags": ["manual"], "review": "todo"}
@@ -343,8 +363,15 @@ def describe_change(before, after, undone):
 
 
 def next_insert_id(edits):
-    n = sum(1 for op in normalize(edits)["ops"] if op.get("op") == "insert")
-    return f"u{n + 1}"
+    e = normalize(edits)
+    used = {op.get("id") for op in e["ops"] if op.get("id")} | set(e["cues"])
+    n = 1
+    for cid in used:
+        if isinstance(cid, str) and cid.startswith("u") and cid[1:].isdigit():
+            n = max(n, int(cid[1:]) + 1)
+    while f"u{n}" in used:
+        n += 1
+    return f"u{n}"
 
 
 # ---------------- 读写与历史 ----------------
@@ -354,42 +381,48 @@ class Store:
     def __init__(self, proj):
         self.path = proj / "edits.json"
         self.hist = proj / "edits_history.json"
+        self._lock = _lock_for(self.path)
 
     def load(self):
-        return normalize(load_json(self.path, {}))
+        with self._lock:
+            return normalize(load_json(self.path, {}))
 
     def save(self, new):
         """保存并把旧内容压进撤销栈。"""
-        old = self.load()
-        if old == new:
+        with self._lock:
+            old = self.load()
+            if old == new:
+                return new
+            h = load_json(self.hist, {"past": [], "future": []})
+            h["past"] = (h["past"] + [old])[-HISTORY_MAX:]
+            h["future"] = []
+            save_json(self.hist, h)
+            save_json(self.path, new)
             return new
-        h = load_json(self.hist, {"past": [], "future": []})
-        h["past"] = (h["past"] + [old])[-HISTORY_MAX:]
-        h["future"] = []
-        save_json(self.hist, h)
-        save_json(self.path, new)
-        return new
 
     def write_quiet(self, new):
         """不进撤销栈地保存（记锚点、重新翻译后对编号这类程序自己做的整理）。"""
-        save_json(self.path, new)
+        with self._lock:
+            save_json(self.path, new)
 
     def map_history(self, fn):
         """撤销 / 重做栈里的每一个状态都用 fn 整理一遍（重新翻译后编号变了，撤销回去也要是新的编号）。"""
-        h = load_json(self.hist, {"past": [], "future": []})
-        if h["past"] or h["future"]:
-            save_json(self.hist, {k: [fn(normalize(x)) for x in h[k]] for k in ("past", "future")})
+        with self._lock:
+            h = load_json(self.hist, {"past": [], "future": []})
+            if h["past"] or h["future"]:
+                save_json(self.hist, {k: [fn(normalize(x)) for x in h[k]] for k in ("past", "future")})
 
     def _move(self, src, dst):
-        h = load_json(self.hist, {"past": [], "future": []})
-        if not h[src]:
-            return None
-        cur = self.load()
-        prev = h[src].pop()
-        h[dst].append(cur)
-        save_json(self.hist, h)
-        save_json(self.path, prev)
-        return prev
+        with self._lock:
+            h = load_json(self.hist, {"past": [], "future": []})
+            if not h[src]:
+                return None
+            cur = self.load()
+            prev = h[src].pop()
+            h[dst].append(cur)
+            save_json(self.hist, h)
+            save_json(self.path, prev)
+            return prev
 
     def undo(self):
         return self._move("past", "future")
@@ -398,39 +431,54 @@ class Store:
         return self._move("future", "past")
 
     def depth(self):
-        h = load_json(self.hist, {"past": [], "future": []})
-        return {"undo": len(h["past"]), "redo": len(h["future"])}
+        with self._lock:
+            h = load_json(self.hist, {"past": [], "future": []})
+            return {"undo": len(h["past"]), "redo": len(h["future"])}
 
     # 便捷操作
     def set_fields(self, cid, body):
-        e = self.load()
-        cur = dict(e["cues"].get(cid, {}))
-        for k, v in body.items():
-            if k == "tr":
-                cur["tr"] = {**cur.get("tr", {}), **v}
-            else:
-                cur[k] = v
-        e["cues"][cid] = cur
-        return self.save(e)
+        with self._lock:
+            e = self.load()
+            cur = dict(e["cues"].get(cid, {}))
+            for k, v in body.items():
+                if k == "tr":
+                    cur["tr"] = {**cur.get("tr", {}), **v}
+                else:
+                    cur[k] = v
+            e["cues"][cid] = cur
+            return self.save(e)
 
     def set_each(self, bodies):
         """几条各改各的字段（统一译法：每条的新译文不一样），算一步撤销。bodies：{条目 id: 字段}。"""
-        e = self.load()
-        for cid, body in bodies.items():
-            cur = dict(e["cues"].get(cid, {}))
-            for k, v in body.items():
-                cur[k] = {**cur.get(k, {}), **v} if k == "tr" else v
-            e["cues"][cid] = cur
-        return self.save(e)
+        with self._lock:
+            e = self.load()
+            for cid, body in bodies.items():
+                cur = dict(e["cues"].get(cid, {}))
+                for k, v in body.items():
+                    cur[k] = {**cur.get(k, {}), **v} if k == "tr" else v
+                e["cues"][cid] = cur
+            return self.save(e)
 
     def set_many(self, cids, body):
         """几条一起改同样的字段（播放看过的一批自动标成已审），算一步撤销。"""
-        e = self.load()
-        for cid in cids:
-            e["cues"][cid] = {**e["cues"].get(cid, {}), **body}
-        return self.save(e)
+        with self._lock:
+            e = self.load()
+            for cid in cids:
+                e["cues"][cid] = {**e["cues"].get(cid, {}), **body}
+            return self.save(e)
 
     def add_op(self, op):
-        e = self.load()
-        e["ops"].append(op)
-        return self.save(e)
+        with self._lock:
+            e = self.load()
+            e["ops"].append(op)
+            return self.save(e)
+
+    def add_insert_op(self, op):
+        """在锁内分配唯一 insert id 并原子写入，避免并发新建（如等待大模型翻译期间连续点击）撞号或覆盖。"""
+        with self._lock:
+            e = self.load()
+            nid = next_insert_id(e)
+            entry = dict(op, op="insert", id=nid)
+            e["ops"].append(entry)
+            self.save(e)
+            return nid

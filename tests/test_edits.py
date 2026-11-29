@@ -59,3 +59,33 @@ def test_restored_caption_skipped_once_translation_uses_it():
     other = dict(title, id="q9", sources=["c1"])
     assert [c["id"] for c in edits.apply([title], {"ops": [op]}, "ja")] == ["q550"]
     assert [c["id"] for c in edits.apply([other], {"ops": [op]}, "ja")] == ["q9", "u1"]  # 还没用上：照常恢复
+
+
+def test_concurrent_add_insert_op_unique_ids(tmp_path):
+    """多线程并发新建字幕时，add_insert_op 锁内分配 id 并原子写入，不撞号、不丢数据。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def worker(i):
+        s = edits.Store(tmp_path)
+        return s.add_insert_op({"start": float(i), "end": float(i + 1), "type": "dialogue",
+                                "orig": f"line-{i}", "tr": {}, "sources": [f"a{i}"]})
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        ids = list(ex.map(worker, range(10)))
+    assert len(set(ids)) == 10
+    saved = edits.Store(tmp_path).load()["ops"]
+    assert len(saved) == 10
+    assert len({op["id"] for op in saved}) == 10
+    assert {op["sources"][0] for op in saved} == {f"a{i}" for i in range(10)}
+
+
+def test_next_insert_id_and_duplicate_insert_healing():
+    """next_insert_id 跳过已占用的最大编号；历史文件里已有重复 insert id 时，apply 自动顺延避免前端无法选中。"""
+    assert edits.next_insert_id({"ops": [{"op": "insert", "id": "u3"}]}) == "u4"
+    dup_ops = [
+        {"op": "insert", "id": "u1", "start": 1.0, "end": 2.0, "type": "dialogue", "orig": "負けないで", "tr": {}, "sources": ["a1"]},
+        {"op": "insert", "id": "u1", "start": 2.5, "end": 4.0, "type": "dialogue", "orig": "と願い", "tr": {}, "sources": ["a2"]},
+    ]
+    out = edits.apply([], {"ops": dup_ops}, "ja")
+    assert [c["id"] for c in out] == ["u1", "u1_2"]
+    assert [c["sources"] for c in out] == [["a1"], ["a2"]]

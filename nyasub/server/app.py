@@ -1393,13 +1393,11 @@ def create_app(token: str | None = None) -> FastAPI:
     @app.post("/api/projects/{pid}/cues")
     def insert_cue(pid: str, body: dict = Body(...)):
         """插入一条：{"start", "end", "orig"?, "tr"?, "type"?}"""
-        from ..core.edits import next_insert_id
-
         run, _ = _current_cues(pid)
         store = EditStore(run.proj)
-        nid = next_insert_id(store.load())
-        store.add_op({"op": "insert", "id": nid, "start": float(body["start"]), "end": float(body["end"]),
-                      "type": body.get("type", "dialogue"), "orig": body.get("orig", ""), "tr": body.get("tr") or {}})
+        nid = store.add_insert_op({"start": float(body["start"]), "end": float(body["end"]),
+                                   "type": body.get("type", "dialogue"), "orig": body.get("orig", ""),
+                                   "tr": body.get("tr") or {}})
         return _edit_result(pid, nid)
 
     def _source_item(run, sid):
@@ -1464,7 +1462,6 @@ def create_app(token: str | None = None) -> FastAPI:
 
     def _cue_from_source(pid, sid, refuse_used=False):
         from ..core import segments
-        from ..core.edits import next_insert_id
         from ..fusion.fuse import _bottom_center
 
         run, cues = _current_cues(pid)
@@ -1479,18 +1476,16 @@ def create_app(token: str | None = None) -> FastAPI:
         # 画面字：底部正中的当台词（叠加的采访台词），其他位置的当说明（译文放在原文旁边）
         typ = "info" if ocr and not _bottom_center(src["event"]) else "dialogue"
         store = EditStore(run.proj)
-        nid = next_insert_id(store.load())
-        op = {"op": "insert", "id": nid, "start": src["start"], "end": src["end"], "type": typ, "orig": orig, "tr": {},
-              "sources": [sid]}
+        op = {"start": src["start"], "end": src["end"], "type": typ, "orig": orig, "tr": {}, "sources": [sid]}
         if ocr:
             op.update(rect=src["rect"], onscreen=True)
         if users:  # 来源已经用在别的字幕里，用户特意另建一条：重新翻译后也照样保留
             op["keep"] = True
-        cue = {"id": nid, "start": src["start"], "end": src["end"], "type": typ, "sources": [sid],
+        cue = {"id": "__pending__", "start": src["start"], "end": src["end"], "type": typ, "sources": [sid],
                "orig": {"lang": run.src, "text": orig}, "tr": {}}
         alts, note = _translate_one(run, cues, cue, _SOURCE_HINT[src["src"]], [_source_for_llm(src, typ)])
         op["tr"] = {k: segments.unbar(a["tr"], k) for k, a in alts.items()}
-        store.add_op(op)
+        nid = store.add_insert_op(op)
         if users:
             dup = "这一块已经用在 " + "、".join(f"#{u}" for u in users) + " 里了，两条会同时显示，记得删掉重复的部分"
             note = f"{dup}；{note}" if note else dup
