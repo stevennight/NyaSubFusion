@@ -870,6 +870,32 @@ def test_vertical_name_card_translation_is_vertical(tmp_path):
     assert "vchars" not in ass.place(layout.build([en], prof3, cfg, "ja"), prof3, cfg.render.styles, 16 / 9, [])[3][0]
 
 
+def test_vertical_columns_space_vs_newline():
+    """竖排只有换行强制分列；同一行里的空格保留为同列内的竖向间距，放不下时才优先在空格处拆列。"""
+    # 1. 同行空格且高度放得下：保持一列，空格占位留出间距
+    assert ass.vertical_columns("水都 新潟", 8) == [["水", "都", "", "新", "潟"]]
+    assert ass.vertical_columns("水都　新潟", 8) == [["水", "都", "", "新", "潟"]]
+    # 2. 显式换行：总是分成两列
+    assert ass.vertical_columns("店主\n杉山淑子", 8) == [["店", "主"], ["杉", "山", "淑", "子"]]
+    # 3. 同行空格但单列放不下：优先在空格处拆列，且不留首尾空格
+    assert ass.vertical_columns("富士造纸合作社 相原和生", 8) == [list("富士造纸合作社"), list("相原和生")]
+    assert ass.vertical_columns("水都 新潟", 4) == [["水", "都"], ["新", "潟"]]
+    assert ass.vertical_columns("东京都 新宿区 歌舞伎町", 8) == [["东", "京", "都", "", "新", "宿", "区"], list("歌舞伎町")]
+    # 4. 整段渲染：单列含空格只输出 4 个可见字事件，但中间留出一格竖向间距
+    cfg = config.Config()
+    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    cue = {"id": "q_v", "start": 1, "end": 5, "type": "info", "onscreen": True, "rect": [0.78, 0.15, 0.86, 0.85],
+           "orig": {"lang": "ja", "text": "水都 新潟"}, "tr": {"zh-Hans": {"text": "水都 新潟"}}, "sources": ["o1"]}
+    _, _, _, placed = ass.place(layout.build([cue], prof, cfg, "ja"), prof, cfg.render.styles, 16 / 9, [])
+    vc = placed[0]["vchars"]
+    assert len(vc) == 4
+    assert len({x for x, _, _ in vc}) == 1                     # 全部在同一列
+    assert [ch for _, _, ch in vc] == ["水", "都", "新", "潟"]
+    dy_normal = vc[1][1] - vc[0][1]
+    dy_gap = vc[2][1] - vc[1][1]
+    assert dy_gap >= round(dy_normal * 1.8)                    # “都”和“新”之间有一格空格间距
+
+
 def test_dialogue_vertical_preset_and_manual_override(tmp_path):
     """台词跟着竖排画面字时自动竖排；台词和说明都可以手动强制横排 / 竖排，并正常导出 ASS。"""
     cfg = config.Config()

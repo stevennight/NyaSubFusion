@@ -119,7 +119,7 @@ def _info_item(cue, layers, cfg):
             shown = pack.display(text, opts)
             lines = pack.wrap(shown, _max_chars(ly, pack, opts) + 4)
             return {"start": cue["start"], "end": cue["end"], "kind": "info", "layers": [(ly, code, [[(l, None)] for l in lines])],
-                    "text": shown,  # 没折行的（竖排时按原来的换行、空格分列）
+                    "text": shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
                     "rect": cue.get("rect"), "sources": cue.get("sources", []), "cue": cue.get("id"), "pos": _pos(cue),
                     "vertical": _vertical_opt(cue)}
     return None

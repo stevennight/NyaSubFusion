@@ -139,20 +139,99 @@ VERTICAL_LANGS = ("zh", "ja")   # 能竖排的译文语言
 _ROW, _COL = 1.08, 1.25         # 竖排：每个字占的高度、每列占的宽度（字号的倍数）
 
 
-def vertical_columns(text, max_rows):
-    """说明译文竖排：按换行和空格分列（“店主 杉山淑子” → 两列，和原来的人名条一样），一列太长再拆；
-    标点换成竖排的写法，一两位的数字 / 字母放在一格里（纵中横），更长的一个一格。返回 [[每格的字]]，第一列在最右边。"""
+def _trim_blanks(cells):
+    lo, hi = 0, len(cells)
+    while lo < hi and not cells[lo]:
+        lo += 1
+    while hi > lo and not cells[hi - 1]:
+        hi -= 1
+    return cells[lo:hi]
+
+
+def _pack_vertical_parts(parts, n, max_rows):
+    """把按空格分开的片段放进 n 列（同列内片段之间补一个空格占位），每列不超过 max_rows；
+    优先让最高列尽量矮、各列长度尽量均衡。放不下返回 None。"""
+    m = len(parts)
+    if m < n:
+        return None
+    lens = [len(p) for p in parts]
+    avg = (sum(lens) + m - n) / n
+    memo = {}
+
+    def solve(i, k):
+        if (i, k) in memo:
+            return memo[(i, k)]
+        if k == 1:
+            h = sum(lens[i:m]) + (m - i - 1)
+            res = ((h, (h - avg) ** 2), [parts[i:m]]) if h <= max_rows else None
+            memo[(i, k)] = res
+            return res
+        best = None
+        for j in range(i + 1, m - k + 2):
+            h = sum(lens[i:j]) + (j - i - 1)
+            if h > max_rows:
+                break
+            sub = solve(j, k - 1)
+            if sub is None:
+                continue
+            cost = (max(h, sub[0][0]), (h - avg) ** 2 + sub[0][1])
+            if best is None or cost < best[0]:
+                best = (cost, [parts[i:j]] + sub[1])
+        memo[(i, k)] = best
+        return best
+
+    ans = solve(0, n)
+    if ans is None:
+        return None
     cols = []
-    for tok in re.split(r"[\s　]+", text or ""):
+    for group in ans[1]:
+        col = []
+        for idx, p in enumerate(group):
+            if idx:
+                col.append("")
+            col += p
+        cols.append(col)
+    return cols
+
+
+def vertical_columns(text, max_rows):
+    """说明译文竖排：按换行分列（“店主\\n杉山淑子” → 两列）；同一行里的空格保留为同列内的竖向间距（“水都 新潟” → 一列，中间空一格），
+    只有单列超过 max_rows 放不下时才拆成多列（优先在空格处拆，尽量各列均衡）；
+    标点换成竖排的写法，一两位的数字 / 字母放在一格里（纵中横），更长的一个一格。返回 [[每格的字]]，第一列在最右边。"""
+    max_rows = max(1, int(max_rows))
+    cols = []
+    for line in (text or "").replace("\\N", "\n").split("\n"):
         cells = []
-        for run in re.findall(r"[0-9A-Za-z]+|[^0-9A-Za-z]", tok):
-            if run[0].isascii() and run[0].isalnum():
+        for run in re.findall(r"[ \t　]+|[0-9A-Za-z]+|[^ \t　0-9A-Za-z]", line.strip()):
+            if run[0].isspace():
+                cells.append("")
+            elif run[0].isascii() and run[0].isalnum():
                 cells += [run] if len(run) <= 2 else list(run)
             else:
                 cells.append(run.translate(_VFORMS))
-        n = -(-len(cells) // max_rows)  # 放不下时拆成几列，各列一样长（不剩下一两个字单独一列）
-        per = -(-len(cells) // n) if n else 0
-        cols += [cells[k:k + per] for k in range(0, len(cells), per)] if per else []
+        cells = _trim_blanks(cells)
+        if not cells:
+            continue
+        if len(cells) <= max_rows:
+            cols.append(cells)
+            continue
+        n = -(-len(cells) // max_rows)  # 放不下时拆成几列，各列尽量均衡（不剩下一两个字单独一列）
+        parts = []
+        cur = []
+        for c in cells:
+            if c:
+                cur.append(c)
+            elif cur:
+                parts.append(cur)
+                cur = []
+        if cur:
+            parts.append(cur)
+        packed = _pack_vertical_parts(parts, n, max_rows) if len(parts) >= n else None
+        if packed:
+            cols += packed
+        else:
+            per = -(-len(cells) // n)
+            cols += [_trim_blanks(cells[k:k + per]) for k in range(0, len(cells), per)]
     return [c for c in cols if c]
 
 
@@ -169,9 +248,9 @@ def _vertical(it, size, px, py, aspect=16 / 9):
 
 
 def _vchars(cols, bx0, by0, w, size):
-    """每个字的中心位置：[[x, y, 字]]，第一列在最右边。"""
+    """每个字的中心位置：[[x, y, 字]]，第一列在最右边；空字符串占位不输出，只留出列内间距。"""
     return [[round(bx0 + w - size * _COL * (i + 0.5)), round(by0 + size * _ROW * (j + 0.5)), ch]
-            for i, col in enumerate(cols) for j, ch in enumerate(col)]
+            for i, col in enumerate(cols) for j, ch in enumerate(col) if ch]
 
 
 def _box(start, end, x0, x1, top, bottom):
