@@ -27,6 +27,7 @@ export interface ProjectSummary {
   videos?: { mux?: string; burn?: string };
   broadcast?: { source: "ttml" | "arib"; file: string | null } | null;   // 字幕来自广播：能输出“广播字幕原样”（没运行也预先判断）
   broadcast_check?: "checking" | "done";   // checking：还在后台看数据流里有没有 4K 广播字幕
+  probe_check?: "checking" | "done";       // checking：还在后台扫描大体积 m2ts 里的延迟广播字幕
   queued?: Queued | null;   // 这一集还在任务队列里排队
   failed?: Failed | null;   // 这一集最近一次任务失败了（程序重启过也有）
   render?: { status: StageStatus; note?: string; files: string[] };   // 输出字幕文件这一步

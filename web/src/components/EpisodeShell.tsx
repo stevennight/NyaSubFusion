@@ -24,6 +24,11 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
   const [epoch, setEpoch] = useState(0);   // 设置在页面外面被换掉了（恢复成模板、回到上次运行时）：各页重新读
   const [dialog, setDialog] = useState<"template" | "preset" | "usage" | null>(null);
   useEffect(() => {
+    if (!s.pid || (s.summary?.probe_check !== "checking" && s.summary?.broadcast_check !== "checking")) return;
+    const t = window.setInterval(() => { s.refreshSummary(); }, 3000);
+    return () => window.clearInterval(t);
+  }, [s.pid, s.summary?.probe_check, s.summary?.broadcast_check, s.refreshSummary]);
+  useEffect(() => {
     if (!s.pid) return;
     api.template(s.pid).then(setTemplate).catch(() => setTemplate(null));
   }, [s.pid, s.version]);
@@ -77,6 +82,9 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
         )}
         {template?.kind === "series" && <span className="link" onClick={() => onSeries(template.name!)}>改作品默认设置</span>}
         <button className="btn sm ghost" title="把这一集的设置存成一个预设，以后新建项目可以选" onClick={() => setDialog("preset")}>存成预设…</button>
+        {s.summary?.probe_check === "checking" && (
+          <span className="chip warn" title="正在后台扫描延迟出现的广播字幕，不影响你浏览、配置或启动运行">正在探测内封字幕…</span>
+        )}
         {d && d.cues.length > 0 && <span className={`chip ${todo ? "warn" : "ok"}`}>{todo ? `待审校 ${todo} / ${d.cues.length}` : "审校完成"}</span>}
         {s.summary?.usage && (s.summary.usage.total.calls > 0 || s.summary.usage.total.cached > 0) && (
           <span className="chip click" title="查看本集大模型 Token 用量与各步骤 / 各接口明细" onClick={() => setDialog("usage")}>

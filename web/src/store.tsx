@@ -25,6 +25,7 @@ interface Store {
   applyEdit: (r: { patch?: CuePatch } | null | undefined) => Promise<void>;
   setConfig: (project: Cfg) => Promise<void>;
   syncConfig: (config: ConfigState, plan?: PlanItem[], bumpVersion?: boolean) => void;
+  refreshSummary: () => Promise<void>;
   run: (body?: { until?: string; redo?: string[]; translate?: string }) => Promise<void>;
   exportVideo: (mode: "mux" | "burn" | "broadcast", profiles?: string[]) => Promise<void>;   // broadcast：只输出广播字幕原样
   cancel: () => Promise<void>;
@@ -195,6 +196,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
   }, [pid, reload]);
 
+  const refreshSummary = useCallback(async () => {
+    if (!pid) return;
+    try { setSummary(await api.project(pid)); } catch { /* 静默 */ }
+  }, [pid]);
   const syncConfig = useCallback((config: ConfigState, plan?: PlanItem[], bumpVersion = false) => {
     setCfg(config);
     if (plan) setSummary((s) => (s ? { ...s, plan } : s));
@@ -246,7 +251,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<Store>(() => ({
     pid, summary, data, config, langs, logs, stageProg, live, liveSec, running, queued, progress, version, appVersion, error,
-    open, reload, applyEdit, setConfig, syncConfig, run, exportVideo, cancel, bump, setError, toast, toastMsg, toastAction, runOpts, setRunOpts,
+    open, reload, applyEdit, setConfig, syncConfig, refreshSummary, run, exportVideo, cancel, bump, setError, toast, toastMsg, toastAction, runOpts, setRunOpts,
   }), [pid, summary, data, config, langs, logs, stageProg, live, liveSec, running, queued, progress, version, appVersion, error, open, reload, applyEdit, setConfig, run, exportVideo, cancel, bump, toast, toastMsg, toastAction, runOpts, setRunOpts]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

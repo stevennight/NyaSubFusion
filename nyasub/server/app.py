@@ -335,10 +335,34 @@ def create_app(token: str | None = None) -> FastAPI:
 
     _probe_locks_guard = threading.Lock()
     _probe_locks: dict[str, threading.Lock] = {}
+    _deep_probes: set[str] = set()
+
+    def _start_deep_probe(lock_key: str, cache_file: Path, sig: str, video: str):
+        with _probe_locks_guard:
+            if lock_key in _deep_probes:
+                return
+            _deep_probes.add(lock_key)
+
+        def go():
+            from ..sources import media
+
+            try:
+                info = media.probe(video, deep_subs=True)
+                if sig and isinstance(info, dict):
+                    save_json(cache_file, {"key": sig, "meta": info, "complete": True})
+            except Exception as e:
+                env.log(f"后台探测延迟广播字幕失败：{e}")
+            finally:
+                with _probe_locks_guard:
+                    _deep_probes.discard(lock_key)
+
+        threading.Thread(target=go, daemon=True, name="nyasub-deep-probe").start()
 
     def _probe_cached(proj: ProjectDir, video: str):
-        """缓存未运行项目前的临时媒体探测结果（按文件大小 + 修改时间失效），避免 10GB m2ts 每次打开 / 刷新重复扫 20+ 秒，
-        并发请求（/projects、/project、/media/info）也只探测一次。"""
+        """未运行项目前的快速媒体探测 + 磁盘缓存：
+        - 首次打开只做基础 ffprobe（~0.3s），立即返回画面/时长/音轨信息，不卡界面；
+        - 若存在可能是延迟广播字幕的 data_streams，转入后台线程深度扫描并更新 media/probe_cache.json；
+        - 再次打开直接命中缓存（<1ms）。"""
         from ..sources import media
 
         vp = Path(video)
@@ -348,24 +372,33 @@ def create_app(token: str | None = None) -> FastAPI:
         except OSError:
             sig = ""
         cache_file = proj.media("probe_cache.json")
+        lock_key = os.path.normcase(os.path.abspath(str(cache_file)))
         if sig:
             rec = load_json(cache_file)
             if isinstance(rec, dict) and rec.get("key") == sig and isinstance(rec.get("meta"), dict):
-                return rec["meta"]
-        lock_key = os.path.normcase(os.path.abspath(str(cache_file)))
+                meta = rec["meta"]
+                if not rec.get("complete", True) and meta.get("delayed_subs_pending"):
+                    _start_deep_probe(lock_key, cache_file, sig, video)
+                return meta
         with _probe_locks_guard:
             lk = _probe_locks.setdefault(lock_key, threading.Lock())
         with lk:
             if sig:
                 rec = load_json(cache_file)
                 if isinstance(rec, dict) and rec.get("key") == sig and isinstance(rec.get("meta"), dict):
-                    return rec["meta"]
-            info = media.probe(video)
+                    meta = rec["meta"]
+                    if not rec.get("complete", True) and meta.get("delayed_subs_pending"):
+                        _start_deep_probe(lock_key, cache_file, sig, video)
+                    return meta
+            info = media.probe(video, deep_subs=False)
+            pending = bool(isinstance(info, dict) and info.get("delayed_subs_pending"))
             if sig and isinstance(info, dict):
                 try:
-                    save_json(cache_file, {"key": sig, "meta": info})
+                    save_json(cache_file, {"key": sig, "meta": info, "complete": not pending})
                 except OSError:
                     pass
+            if pending:
+                _start_deep_probe(lock_key, cache_file, sig, video)
             return info
 
     def summary(pid):
@@ -375,11 +408,12 @@ def create_app(token: str | None = None) -> FastAPI:
         from ..sources import media
 
         meta = run.results.get("probe")
-        if not meta:  # 还没运行过：探测一次并按文件指纹缓存到 media/probe_cache.json
+        if not meta:  # 还没运行过：快速探测一次并缓存，延迟广播字幕扫描放后台
             try:
                 meta = _probe_cached(proj, p["video"])
             except Exception:
                 meta = None
+        probe_check = "checking" if isinstance(meta, dict) and meta.get("delayed_subs_pending") else "done"
         playable = media.browser_playable(p["video"], meta) if meta else None
         # 字幕来自广播：能输出“广播字幕原样”。还没读字幕时也预先判断（2K 看字幕轨，4K 在后台看一眼数据流）
         bs = run._broadcast_source(meta, guess=True) if meta else None
@@ -399,6 +433,7 @@ def create_app(token: str | None = None) -> FastAPI:
             "broadcast": ({"source": bs[0], "file": run.broadcast_name() if Path(p["video"]).with_name(run.broadcast_name()).exists() else None}
                           if bs else None),
             "broadcast_check": bc_check,
+            "probe_check": probe_check,
             "queued": queue.waiting(pid),  # 还在任务队列里排队：{"item", "kind", "ahead"}
             "failed": queue.last_failed(pid),  # 最近一次任务失败了（程序重启过也有）：页头运行条直接显示原因
             "proxy": "direct" if playable else ("ready" if proj.media(media.PROXY_NAME).exists()

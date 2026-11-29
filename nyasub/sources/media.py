@@ -96,7 +96,7 @@ def _shift_ass(path, offset_sec):
     subs.save(str(path))
 
 
-def probe(path):
+def probe(path, deep_subs: bool = True):
     _need("ffprobe")
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
@@ -147,9 +147,12 @@ def probe(path):
             })
             sub_idx += 1
     if not res["subtitles"] and res.get("data_streams"):
-        delayed = _probe_delayed_subs(path, info.get("streams", []), res["start_time"])
-        if delayed:
-            res["subtitles"] = delayed
+        if deep_subs:
+            delayed = _probe_delayed_subs(path, info.get("streams", []), res["start_time"])
+            if delayed:
+                res["subtitles"] = delayed
+        else:
+            res["delayed_subs_pending"] = True
     if res["video"] is None and not res["has_audio"]:
         raise RuntimeError(f"{path} 里既没有视频也没有音频")
     return res
