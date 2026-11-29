@@ -121,6 +121,8 @@ export const api = {
   putSeriesReadings: (name: string, body: Record<string, Reading[]>) => call<Record<string, Reading[]>>(`/api/series/${encodeURIComponent(name)}/readings`, json("PUT", body)),
   renameSeries: (name: string, to: string) => call<SeriesDoc>(`/api/series/${encodeURIComponent(name)}/rename`, json("POST", { name: to })),
   exportSeriesUrl: (name: string) => q(`/api/series/${encodeURIComponent(name)}/export`),
+  exportSeriesTo: (name: string, dir: string) =>
+    call<{ path: string; files: string[] }>(`/api/series/${encodeURIComponent(name)}/export`, json("POST", { dir })),
   importSeries: (body: { data: string; name?: string; mode?: "merge" | "replace" }) =>
     call<{ name: string; mode: string; files: string[]; terms: number; readings: number; songs: number }>("/api/series/import", json("POST", body)),
   seriesValues: (name: string, keys: string[][]) =>

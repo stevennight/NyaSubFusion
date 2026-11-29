@@ -50,3 +50,10 @@ def test_series_export_and_import_merge_replace(client, isolated_home):
     r4 = client.post("/api/series/import", json={"data": b64, "name": "副本作品", "mode": "replace"})
     assert r4.status_code == 200 and r4.json()["terms"] == 1
     assert {t["src"] for t in load_json(dst / "glossary.json")["terms"]} == {"白浜"}
+
+    # 5) 桌面端导出到指定文件夹（POST /export）
+    out_dir = isolated_home / "exported"
+    out_dir.mkdir()
+    r5 = client.post("/api/series/新日本風土記/export", json={"dir": str(out_dir)})
+    assert r5.status_code == 200
+    assert (out_dir / "新日本風土記.nyaseries.zip").is_file()

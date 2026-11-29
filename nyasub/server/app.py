@@ -1235,12 +1235,9 @@ def create_app(token: str | None = None) -> FastAPI:
 
     _SERIES_BUNDLE_FILES = ("series.toml", "glossary.json", "readings.json", "songs.json")
 
-    @app.get("/api/series/{name}/export")
-    def export_series_bundle(name: str):
-        """导出作品包（.zip）：打包 series.toml / glossary.json / readings.json / songs.json（不含 backup 与 API Key）。"""
+    def _build_series_zip(name: str) -> tuple[bytes, str, list[str]]:
         import io
         import zipfile
-        from urllib.parse import quote
 
         sdir = config_mod.series_dir(name)
         if not sdir.is_dir():
@@ -1258,8 +1255,27 @@ def create_app(token: str | None = None) -> FastAPI:
             manifest = {"format": "nyasub-series", "version": 1, "name": name, "files": included, "exported_at": round(time.time(), 3)}
             zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         safe = re.sub(r'[\\/:*?"<>|]+', "_", name).strip() or "series"
-        fname_hdr = f"attachment; filename=\"series.nyaseries.zip\"; filename*=UTF-8''{quote(f'{safe}.nyaseries.zip')}"
-        return Response(content=buf.getvalue(), media_type="application/zip", headers={"Content-Disposition": fname_hdr})
+        return buf.getvalue(), f"{safe}.nyaseries.zip", included
+
+    @app.get("/api/series/{name}/export")
+    def export_series_bundle(name: str):
+        """导出作品包（.zip）：打包 series.toml / glossary.json / readings.json / songs.json（不含 backup 与 API Key）。"""
+        from urllib.parse import quote
+
+        data, fname, _ = _build_series_zip(name)
+        fname_hdr = f"attachment; filename=\"series.nyaseries.zip\"; filename*=UTF-8''{quote(fname)}"
+        return Response(content=data, media_type="application/zip", headers={"Content-Disposition": fname_hdr})
+
+    @app.post("/api/series/{name}/export")
+    def export_series_bundle_to_dir(name: str, body: dict = Body(...)):
+        """桌面端导出作品包到指定文件夹（避免 WebView2 拦截 <a> download）。"""
+        dest_dir = Path((body.get("dir") or "").strip())
+        if not dest_dir.is_dir():
+            raise HTTPException(400, f"导出目录不存在：{dest_dir}")
+        data, fname, included = _build_series_zip(name)
+        out = dest_dir / fname
+        out.write_bytes(data)
+        return {"path": str(out), "files": included}
 
     @app.post("/api/series/import")
     def import_series_bundle(body: dict = Body(...)):

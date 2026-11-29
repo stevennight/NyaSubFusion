@@ -5,7 +5,7 @@ import { Modal } from "../components/Modal";
 import { SongLookupPanel } from "../components/SongLookupModal";
 import { TemplateEditor } from "../components/TemplateEditor";
 import { useStore } from "../store";
-import type { SeriesDoc, SongItem } from "../types";
+import type { SeriesDoc, SongItem, TauriGlobal } from "../types";
 import { useOpenVideo } from "./Library";
 import { SeriesNotes } from "./Notes";
 import { briefError, STAGE_LBL } from "../util";
@@ -184,13 +184,35 @@ export function SeriesPage({ name, tab, setTab, onOpened, onRenamed }: {
     try { await api.renameSeries(name, to); s.toast(`已改名为「${to}」，各集的所属作品一起改了`); onRenamed(to); if (s.pid) s.reload(); }
     catch (e) { s.setError((e as Error).message); }
   };
-  const exportBundle = () => {
-    const a = document.createElement("a");
-    a.href = api.exportSeriesUrl(name);
-    a.download = `${name}.nyaseries.zip`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+  const exportBundle = async () => {
+    const tauri = (window as unknown as { __TAURI__?: TauriGlobal }).__TAURI__;
+    try {
+      if (tauri?.dialog) {
+        const dir = await tauri.dialog.open({ directory: true, multiple: false });
+        if (typeof dir !== "string" || !dir) return;
+        const r = await api.exportSeriesTo(name, dir);
+        s.toast(`已导出作品包：${r.path}`);
+        return;
+      }
+      const res = await fetch(api.exportSeriesUrl(name));
+      if (!res.ok) {
+        let msg = res.statusText;
+        try { msg = (await res.json()).detail ?? msg; } catch { /* ignore */ }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${name}.nyaseries.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      s.toast(`已导出作品包：${name}.nyaseries.zip`);
+    } catch (e) {
+      s.setError((e as Error).message);
+    }
   };
   const openEp = (pid: string, video: string) => { if (s.pid === pid) onOpened(); else ov.open(video); };
   return (
