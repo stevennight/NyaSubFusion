@@ -326,3 +326,42 @@ def test_visual_width_and_sentence_punct_wrapping():
     # 超长英文句：断在 draw. 后，不断成 "... draw. It / believes? ..."
     s2 = "♪ Shadow which GOD draw. It believes? It does not believe?"
     assert ja.wrap(s2, 30) == ["♪ Shadow which GOD draw.", "It believes? It does not believe?"]
+
+
+def test_two_pass_anomaly_refinement_preserves_normal_and_fixes_stretched():
+    """两遍式异常隔离对齐：
+    1) 正常句子完全不进入第二遍（0 毫秒改动）；
+    2) 单句因尾音误吸 6 秒后杂音而被拉长到 8s 并把后句顶晚时，第二遍局部加句内空白惩罚把前句拉回真实位置、释放后句空间。"""
+    T, V = 650, 12  # 13.0s @ 0.02s/frame
+    lp = np.full((T, V), -6.0, dtype=np.float32)
+    lp[:, 0] = -0.05  # blank 默认高概率
+
+    # 句 0（锚点）：tokens [1,2,3,4] 在 frames 20..40 (0.4s..0.8s)
+    for k, tok in enumerate([1, 2, 3, 4]):
+        lp[20 + k * 5: 23 + k * 5, tok] = -0.1
+    # 句 1（异常句）：tokens [5,6,7,8,9,10] 真身在 frames 60..115 (1.2s..2.3s)，
+    # 但尾部的 [8,9,10] 在 frames 420..450 (8.4s..9.0s) 出现更强的伪峰（模拟多人重叠杂音），第一遍会把句 1 拉长到 7.8s
+    for k, tok in enumerate([5, 6, 7]):
+        lp[60 + k * 8: 64 + k * 8, tok] = -0.1
+    for k, tok in enumerate([8, 9, 10]):
+        lp[90 + k * 8: 94 + k * 8, tok] = -2.2   # 真实尾音（被重叠声压弱）
+        lp[420 + k * 8: 424 + k * 8, tok] = -0.05  # 6.6 秒后的伪峰（更强，诱发第一遍拉长）
+    # 句 2（被顶飞的后句）：tokens [1,2,3,4] 真身在 frames 150..180 (3.0s..3.6s)，在 frames 470..490 也有相似杂音
+    for k, tok in enumerate([1, 2, 3, 4]):
+        lp[150 + k * 7: 154 + k * 7, tok] = -0.8
+        lp[470 + k * 5: 474 + k * 5, tok] = -0.9
+    # 句 3（后锚点）：tokens [5,6,7,8] 在 frames 580..610 (11.6s..12.2s，与句 2 间隔 > 1.5s)
+    for k, tok in enumerate([5, 6, 7, 8]):
+        lp[580 + k * 7: 584 + k * 7, tok] = -0.1
+
+    flat = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3, 4, 5, 6, 7, 8]
+    ranges = [(0, 0, 4), (1, 4, 10), (2, 10, 14), (3, 14, 18)]
+    spans = forced_align.ctc_viterbi_align(lp, flat, blank=0)
+    p2, fixed = forced_align._refine_anomalous_runs(lp, 0, T, flat, ranges, spans, 0, 0.02, intra_blank_penalty=0.03)
+    assert fixed == 1
+    # 锚点 0 和 3 完全未改动
+    assert p2[0] == forced_align._trim_outlier_spans(spans[0:4], 0.02)
+    assert p2[3] == forced_align._trim_outlier_spans(spans[14:18], 0.02)
+    # 句 1 收回到真实位置（结束 < 3.0s），不再拉到 9.0s；句 2 回到真实位置（3.0s..3.6s）
+    assert p2[1][-1][1] * 0.02 < 3.0
+    assert 2.8 <= p2[2][0][0] * 0.02 <= 3.3 and p2[2][-1][1] * 0.02 <= 4.0

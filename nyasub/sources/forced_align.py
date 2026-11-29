@@ -129,6 +129,8 @@ def ctc_viterbi_align(
     band_margin_s: float = 3.0,
     band_slope: float = 0.4,
     band_cap: float = 2.5,
+    intra_blank_penalty: float = 0.0,
+    seg_boundaries: set[int] | None = None,
 ) -> list[tuple[int, int, float]]:
     """标准 / 软时间带 CTC Viterbi 强制对齐。
 
@@ -182,9 +184,21 @@ def ctc_viterbi_align(
         if ext[s] != blank and ext[s] != ext[s - 2]:
             can_skip[s] = True
 
+    # 可选句内空白惩罚：仅对句内 blank 态（2*k, 0 < k < L 且 k 不在句界 seg_boundaries）扣分，
+    # 句与句之间的 blank 零惩罚。用于第二遍局部异常重对齐，防止单句跨数秒杂音拉长并顶飞后句。
+    state_pen = None
+    if intra_blank_penalty > 0.0:
+        bset = seg_boundaries or set()
+        state_pen = np.zeros(S, dtype=np.float32)
+        for k in range(1, L):
+            if k not in bset:
+                state_pen[2 * k] = np.float32(intra_blank_penalty)
+
     idx_arr = np.arange(S, dtype=np.int32)
     for t in range(1, T):
         emit = log_probs[t, ext_arr]
+        if state_pen is not None:
+            emit = emit - state_pen
         if use_band:
             tf = np.float32(t)
             over = np.maximum(np.float32(0.0), lo_arr - tf) + np.maximum(np.float32(0.0), tf - hi_arr)
@@ -424,6 +438,123 @@ def _trim_outlier_spans(valid: list[tuple[int, int, float]], frame_dur: float, m
     return valid[lo:hi] if hi > lo else valid
 
 
+def _span_stats(valid: list[tuple[int, int, float]], frame_dur: float) -> tuple[float, float, float]:
+    """返回单个语音段的 (总时长秒, 句内最大空洞秒, 平均音素 log_prob)。"""
+    if not valid:
+        return 0.0, 0.0, -99.0
+    dur = (valid[-1][1] - valid[0][0]) * frame_dur
+    max_gap = max(((valid[k][0] - valid[k - 1][1]) * frame_dur for k in range(1, len(valid))), default=0.0)
+    avg_lp = sum(sp[2] for sp in valid) / len(valid)
+    return dur, max_gap, avg_lp
+
+
+def _is_stretched_seg(valid: list[tuple[int, int, float]], frame_dur: float) -> bool:
+    """判断单句是否发生异常拉长（多人重叠/杂音把句尾或句首音素拽到几秒外，正常慢语速/带停顿句子不会触发）。"""
+    if len(valid) < 4:
+        return False
+    dur, max_gap, _ = _span_stats(valid, frame_dur)
+    n = len(valid)
+    return (max_gap >= 2.0 and dur > max(4.5, n * 0.20)) or dur > max(6.0, n * 0.30)
+
+
+def _refine_anomalous_runs(
+    log_probs: np.ndarray,
+    f0: int,
+    f1: int,
+    flat_tokens: list[int],
+    ranges: list[tuple[int, int, int]],
+    spans: list[tuple[int, int, float]],
+    blank_id: int,
+    frame_dur: float,
+    intra_blank_penalty: float = 0.03,
+) -> tuple[list[list[tuple[int, int, float]]], int]:
+    """两遍式异常隔离重对齐：
+    - 第一遍正常对齐的 98%+ 句子完全不动；
+    - 仅对触发异常拉长（及其紧随其后被多米诺顶挤的 1~5 句）的局部小窗口，以前后健康锚点为界，
+      复用内存里的 log_probs 带句内空白惩罚重跑一次局部 Viterbi；仅当确实消除异常拉长时采纳。"""
+    trimmed: list[list[tuple[int, int, float]]] = []
+    for _, a_i, b_i in ranges:
+        if b_i <= a_i:
+            trimmed.append([])
+        else:
+            v = [sp for sp in spans[a_i:b_i] if sp[0] >= 0]
+            trimmed.append(_trim_outlier_spans(v, frame_dur) if v else [])
+
+    stretched = [_is_stretched_seg(v, frame_dur) for v in trimmed]
+    if not any(stretched):
+        return trimmed, 0
+
+    fixed_runs = 0
+    m = 0
+    M = len(ranges)
+    while m < M:
+        if not stretched[m]:
+            m += 1
+            continue
+        a = m
+        b = m
+        # 向后纳入紧挨着被多米诺顶挤的后续句（最多 5 句），遇到明显隔开且健康的锚点即停
+        while b + 1 < M and (b - a) < 5:
+            nxt_v = trimmed[b + 1]
+            cur_v = trimmed[b]
+            if stretched[b + 1]:
+                b += 1
+                continue
+            if not nxt_v or not cur_v:
+                break
+            gap_s = (nxt_v[0][0] - cur_v[-1][1]) * frame_dur
+            nxt_dur, _, nxt_lp = _span_stats(nxt_v, frame_dur)
+            crushed = nxt_dur < max(0.6, len(nxt_v) * 0.06) or nxt_lp < -4.5
+            if gap_s <= 1.5 and (crushed or (b - a) < 2):
+                b += 1
+            else:
+                break
+
+        sub_f0 = (f0 + trimmed[a - 1][-1][1]) if (a > 0 and trimmed[a - 1]) else f0
+        sub_f1 = (f0 + trimmed[b + 1][0][0]) if (b + 1 < M and trimmed[b + 1]) else f1
+        sub_tokens: list[int] = []
+        sub_ranges: list[tuple[int, int]] = []
+        sub_bounds: set[int] = set()
+        for k in range(a, b + 1):
+            _, a_i, b_i = ranges[k]
+            s_a = len(sub_tokens)
+            sub_tokens.extend(flat_tokens[a_i:b_i])
+            s_b = len(sub_tokens)
+            sub_ranges.append((s_a, s_b))
+            if s_b > s_a:
+                sub_bounds.add(s_b)
+
+        if sub_tokens and sub_f1 - sub_f0 >= len(sub_tokens):
+            sub_spans = ctc_viterbi_align(
+                log_probs[sub_f0:sub_f1],
+                sub_tokens,
+                blank=blank_id,
+                frame_dur=frame_dur,
+                intra_blank_penalty=intra_blank_penalty,
+                seg_boundaries=sub_bounds,
+            )
+            if sub_spans:
+                df = sub_f0 - f0
+                cand: list[list[tuple[int, int, float]]] = []
+                for s_a, s_b in sub_ranges:
+                    if s_b <= s_a:
+                        cand.append([])
+                    else:
+                        v = [(sp[0] + df, sp[1] + df, sp[2]) for sp in sub_spans[s_a:s_b] if sp[0] >= 0]
+                        cand.append(_trim_outlier_spans(v, frame_dur) if v else [])
+                before_durs = [_span_stats(trimmed[k], frame_dur)[0] for k in range(a, b + 1)]
+                before_gaps = [_span_stats(trimmed[k], frame_dur)[1] for k in range(a, b + 1)]
+                after_durs = [_span_stats(v, frame_dur)[0] for v in cand]
+                after_gaps = [_span_stats(v, frame_dur)[1] for v in cand]
+                if max(after_durs, default=0.0) < max(before_durs, default=0.0) * 0.85 or max(after_gaps, default=0.0) < max(before_gaps, default=0.0) - 1.0:
+                    for off_k, v in enumerate(cand):
+                        if v:
+                            trimmed[a + off_k] = v
+                    fixed_runs += 1
+        m = b + 1
+    return trimmed, fixed_runs
+
+
 def _group_windows(segs: list[dict], max_gap: float = 6.0, max_span: float = 120.0, max_count: int = 35) -> list[list[int]]:
     """把语音段按自然停顿与时长上限切分为对齐窗口（返回索引列表）。"""
     groups: list[list[int]] = []
@@ -525,14 +656,11 @@ def align_segments(
         if not spans:
             continue
 
+        trimmed_list, _ = _refine_anomalous_runs(log_probs, f0, f1, flat_tokens, ranges, spans, blank_id, frame_dur)
         win_last_end = prev_win_end
-        for idx, a_i, b_i in ranges:
-            if b_i <= a_i:
+        for (idx, a_i, b_i), valid in zip(ranges, trimmed_list):
+            if b_i <= a_i or not valid:
                 continue
-            valid = [sp for sp in spans[a_i:b_i] if sp[0] >= 0]
-            if not valid:
-                continue
-            valid = _trim_outlier_spans(valid, frame_dur)
             ns_rel = actual_start + (f0 + valid[0][0]) * frame_dur
             ne_rel = actual_start + (f0 + valid[-1][1]) * frame_dur
             if ne_rel > ns_rel + 0.05:
