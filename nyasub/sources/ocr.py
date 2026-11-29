@@ -661,13 +661,23 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
 
 
 def save_crop(img, ev, path):
-    """从整帧里截出这条画面字（四周多留点背景，方便判断是叠加字幕还是实物上的字）。"""
+    """从整帧里截出这条画面字（四周多留点背景，方便判断是叠加字幕还是实物上的字）。
+    大字号、长时间停留但本地 OCR 只框出 1~2 个字的（常见于毛笔书法/艺术体大标题），
+    适当放大纵横留白，让视觉复核模型能一眼看全整块标题，避免只剩单字被误丢。"""
     H, W = img.shape[:2]
     x0, y0, x1, y1 = ev.get("crop_rect") or ev["rect"]
     lh = (y1 - y0) * H / max(1, ev["lines"]) if not ev["vertical"] else (x1 - x0) * W / max(1, ev["lines"])
     pad = max(10, int(lh * 0.8))
-    X0, Y0 = max(0, int(x0 * W) - pad), max(0, int(y0 * H) - pad)
-    X1, Y1 = min(W, int(x1 * W) + pad), min(H, int(y1 * H) + pad)
+    compact = "".join((ev.get("text") or "").split())
+    dur = float(ev.get("end") or 0) - float(ev.get("start") or 0)
+    if 1 <= len(compact) <= 2 and lh >= H * 0.07 and dur >= 2.5:
+        pad_x = max(pad, int(lh * 1.5))
+        pad_y_up = max(pad, int(lh * 1.5))
+        pad_y_dn = max(pad, int(lh * 3.5))
+    else:
+        pad_x = pad_y_up = pad_y_dn = pad
+    X0, Y0 = max(0, int(x0 * W) - pad_x), max(0, int(y0 * H) - pad_y_up)
+    X1, Y1 = min(W, int(x1 * W) + pad_x), min(H, int(y1 * H) + pad_y_dn)
     return _imwrite(path, img[Y0:Y1, X0:X1])
 
 

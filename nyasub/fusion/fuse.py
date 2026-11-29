@@ -343,7 +343,8 @@ def _drop_misread(ocr_events, pack, gap=0.5):
                 or (pack.meaningful.search(loc) and len(norm(loc)) > 3):
             continue
         if any(o is not e and not o.get("dropped") and o["start"] - gap <= e["end"] and e["start"] <= o["end"] + gap
-               and _same_place(o["rect"], e["rect"]) and sim(o["text"], e["text"]) >= 70 for o in ocr_events):
+               and _same_place(o["rect"], e["rect"]) and sim(o["text"], e["text"]) >= 70
+               and len(norm(o["text"])) >= len(norm(e["text"])) * 0.85 for o in ocr_events):
             e["dropped"] = "dup_vlm"
 
 

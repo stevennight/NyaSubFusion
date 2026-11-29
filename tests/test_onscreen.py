@@ -984,6 +984,32 @@ def test_vertical_info_slides_beside_sibling_and_centers_vertically():
     assert abs(box_mid - ref_mid) < 10
 
 
+def test_drop_misread_keeps_more_complete_caption_and_crop_expands_for_big_single_char(tmp_path):
+    """1) _drop_misread 不应把完整的双语/多行大标题（如「新日本風土記\\nSHIN NIHON FUDOKI」）因为重叠了较短的残缺英文子框而误杀；
+    2) 大字号长停留的单字残框（毛笔书法大标题首字），save_crop 应向下扩大留白让 VLM 看全整块标题。"""
+    import cv2
+    import numpy as np
+    from nyasub import lang
+    from nyasub.fusion.fuse import _drop_misread
+    from nyasub.sources import ocr
+
+    ev_full = {"id": "o1577", "start": 3535.4, "end": 3541.3, "text": "新日本風土記\nSHIN NIHON FUDOKI",
+               "text_local": "SHIN NIHON FUDOKI", "rect": [0.767, 0.545, 0.956, 0.978]}
+    ev_part = {"id": "o1579", "start": 3537.0, "end": 3541.1, "text": "SHIN NIHON FUDOKI",
+               "text_local": "SHIN NIHON FUDOKI", "rect": [0.712, 0.755, 0.947, 0.774]}
+    _drop_misread([ev_full, ev_part], lang.get("ja"))
+    assert not ev_full.get("dropped")
+
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    ev_big = {"id": "o861", "start": 1796.8, "end": 1803.7, "text": "新", "lines": 1, "vertical": False,
+              "rect": [0.074, 0.536, 0.209, 0.638]}
+    out = tmp_path / "big.jpg"
+    assert ocr.save_crop(img, ev_big, str(out))
+    crop = cv2.imread(str(out))
+    # 720p 下原框高约 73px，常规 0.8x pad 总高约 190px；大字单字残框向下扩 3.5x 后应 >= 300px
+    assert crop.shape[0] >= 300
+
+
 def test_decoupled_position_and_text_align(tmp_path):
     """画面停靠位置（align 1-9）与块内文字对齐（text_align）完全独立：
     1. 横排停靠左上角（align=7）同时设居中对齐（text_align='center'）→ 仍在左上角，但 ASS 用 \\an8 居中；
