@@ -1,5 +1,5 @@
 // 内核接口客户端。开发时由 Vite 代理到本地服务，打包后同源访问。
-import type { MediaInfo, Queued } from "./types";
+import type { MediaInfo, Queued, UsageStats } from "./types";
 import type { Cfg, CliModel, ConfigState, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary } from "./types";
 
 const params = new URLSearchParams(location.search);
@@ -77,6 +77,7 @@ export const api = {
     call<{ alts: { orig: string; tr: string }[]; lang: string }>(`/api/projects/${pid}/cues/${cid}/retranslate`, json("POST", body)),
   retranslateBatch: (pid: string, ids: string[], body: { instruction?: string; type?: string; lang?: string } = {}) =>
     call<EditResult & { updated: number }>(`/api/projects/${pid}/cues/retranslate_batch`, json("POST", { ids, ...body })),
+  clearUsage: (pid: string) => call<UsageStats>(`/api/projects/${pid}/usage`, { method: "DELETE" }),
   export: (pid: string, profiles?: string[]) => call<{ files: string[]; dir: string }>(`/api/projects/${pid}/export`, json("POST", { profiles })),
   exportBroadcast: (pid: string) =>
     call<{ started: boolean; file: string; queued: Queued | null }>(`/api/projects/${pid}/export_broadcast`, json("POST", {})),

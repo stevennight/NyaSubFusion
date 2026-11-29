@@ -6,10 +6,24 @@ export interface PlanItem { stage: string; status: StageStatus; seconds?: number
 
 export interface Job { status: "running" | "done" | "failed" | "waiting" | "cancelled"; error?: string | null; started: number }
 
+export interface UsageBucket {
+  calls: number; cached: number; unreported?: number;
+  input: number; output: number; total: number;
+  images?: number; audio?: number;
+}
+export interface UsageModelBucket extends UsageBucket { kind: string; provider: string; model: string }
+export interface UsageStats {
+  total: UsageBucket;
+  by_purpose: Record<string, UsageBucket>;
+  by_model: Record<string, UsageModelBucket>;
+  updated: number;
+}
+
 export interface ProjectSummary {
   id: string; video: string; name: string; workdir: string;
   meta: { duration: number; video?: { width: number; height: number; aspect: number; codec?: string } | null } | null;
   src: string | null; plan: PlanItem[]; job: Job | null; config_files: string[]; outputs: string[];
+  usage?: UsageStats;
   videos?: { mux?: string; burn?: string };
   broadcast?: { source: "ttml" | "arib"; file: string | null } | null;   // 字幕来自广播：能输出“广播字幕原样”（没运行也预先判断）
   broadcast_check?: "checking" | "done";   // checking：还在后台看数据流里有没有 4K 广播字幕

@@ -349,9 +349,12 @@ def create_app(token: str | None = None) -> FastAPI:
         if bs and bs[0] == "peek":
             bs, bc_check = None, "checking"
             peek_broadcast(pid, run, meta)
+        from ..core import usage as usage_mod
+
         return {
             "id": pid, "video": p["video"], "name": Path(p["video"]).name, "workdir": str(proj.root),
             "meta": meta, "src": run.src, "plan": (plan := run.plan()), "render": run.render_status(plan), "job": hub.status(pid),
+            "usage": usage_mod.load(proj.root),
             "config_files": run.config_files, "outputs": run.output_names(),
             "videos": {m: n for m, n in run.video_names().items() if Path(p["video"]).with_name(n).exists()},
             # source：ttml / arib；file：已经输出了的文件名；broadcast_check：checking = 还在看数据流
@@ -364,6 +367,18 @@ def create_app(token: str | None = None) -> FastAPI:
                                                 or media.hls_state(proj.media(media.HLS_DIR), float(meta.get("duration") or 0))["complete"]
                                                 else proxy_jobs.get(pid, {}).get("status", "none")),
         }
+
+    @app.get("/api/projects/{pid}/usage")
+    def get_usage(pid: str):
+        from ..core import usage as usage_mod
+
+        return usage_mod.load(make_run(pid).proj.root)
+
+    @app.delete("/api/projects/{pid}/usage")
+    def clear_usage(pid: str):
+        from ..core import usage as usage_mod
+
+        return usage_mod.reset(make_run(pid).proj.root)
 
     # ---------- 基本 ----------
     @app.get("/api/health")

@@ -9,6 +9,7 @@ import re
 import time
 from pathlib import Path
 
+from ..core import usage as usage_mod
 from ..core.store import digest, load_json, save_json
 from ..env import cache_valid, check_cancel, log
 
@@ -25,8 +26,10 @@ class LLM:
         c = cfg.llm
         self.c = c
         self.effort = (effort or "").strip()
-        ep = cfg.endpoint(purpose or ("vision" if vision else "translate"))
+        self.purpose = purpose or ("vision" if vision else "translate")
+        ep = cfg.endpoint(self.purpose)
         self.kind = ep.get("kind") or "openai"
+        self.provider = ep.get("name") or ""
         self.command = ep.get("command") or ""
         self.model = ep["model"]
         self.client = None
@@ -42,6 +45,7 @@ class LLM:
         else:
             raise RuntimeError(f"不支持的大模型接口类型：{self.kind}")
         self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.proj_dir = self.cache_dir.parent if self.cache_dir and self.cache_dir.name == "llm_cache" else None
         self.usage = None  # 最近一次真正发出去的请求的用量（读缓存时是 None）
 
     def chat_json(self, system, user, images=None, audio=None):
@@ -61,8 +65,16 @@ class LLM:
         cache = self.cache_dir / f"{key}.json" if self.cache_dir else None
         self.usage = None
         if cache and cache_valid(cache):
+            usage_mod.record(
+                self.proj_dir, purpose=self.purpose, kind=self.kind, provider=self.provider,
+                model=self.model, usage=None, cached=True, images=len(images or []), audio=1 if audio else 0,
+            )
             return load_json(cache)
         result = self._call(system, user, images, **({"audio": audio} if audio else {}))
+        usage_mod.record(
+            self.proj_dir, purpose=self.purpose, kind=self.kind, provider=self.provider,
+            model=self.model, usage=self.usage, cached=False, images=len(images or []), audio=1 if audio else 0,
+        )
         if cache:
             save_json(cache, result)
         return result

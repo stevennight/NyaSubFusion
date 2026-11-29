@@ -7,9 +7,10 @@ import { NotesPage } from "../pages/Notes";
 import { OutputPage } from "../pages/Output";
 import { ProcessPage } from "../pages/Process";
 import { useStore } from "../store";
-import type { TemplateInfo } from "../types";
+import type { TemplateInfo, UsageStats } from "../types";
 import { langName } from "../util";
 import { FailBanner } from "./FailBanner";
+import { Modal } from "./Modal";
 import { PageGuard } from "./PageGuard";
 import { RunBar } from "./RunBar";
 import { SavePresetDialog, TemplateDialog, templateTitle } from "./TemplateDialogs";
@@ -21,7 +22,7 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
   const d = s.data;
   const [template, setTemplate] = useState<TemplateInfo | null>(null);
   const [epoch, setEpoch] = useState(0);   // 设置在页面外面被换掉了（恢复成模板、回到上次运行时）：各页重新读
-  const [dialog, setDialog] = useState<"template" | "preset" | null>(null);
+  const [dialog, setDialog] = useState<"template" | "preset" | "usage" | null>(null);
   useEffect(() => {
     if (!s.pid) return;
     api.template(s.pid).then(setTemplate).catch(() => setTemplate(null));
@@ -76,6 +77,11 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
         {template?.kind === "series" && <span className="link" onClick={() => onSeries(template.name!)}>改作品默认设置</span>}
         <button className="btn sm ghost" title="把这一集的设置存成一个预设，以后新建项目可以选" onClick={() => setDialog("preset")}>存成预设…</button>
         {d && d.cues.length > 0 && <span className={`chip ${todo ? "warn" : "ok"}`}>{todo ? `待审校 ${todo} / ${d.cues.length}` : "审校完成"}</span>}
+        {s.summary?.usage && (s.summary.usage.total.calls > 0 || s.summary.usage.total.cached > 0) && (
+          <span className="chip click" title="查看本集大模型 Token 用量与各步骤 / 各接口明细" onClick={() => setDialog("usage")}>
+            Token {fmtTok(s.summary.usage.total.total)}
+          </span>
+        )}
         <span className="sp" />
         <RunBar />
       </div>
@@ -99,6 +105,96 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
         <TemplateDialog doc={doc} onClose={() => setDialog(null)} onRestoredLastRun={() => { s.reload().then(() => setEpoch((n) => n + 1)); setDialog(null); }} />
       )}
       {dialog === "preset" && <SavePresetDialog onClose={() => setDialog(null)} />}
+      {dialog === "usage" && s.pid && s.summary?.usage && (
+        <UsageModal usage={s.summary.usage} onClose={() => setDialog(null)} onClear={async () => {
+          await api.clearUsage(s.pid!);
+          await s.reload();
+          s.toast("已清空本集用量统计");
+        }} />
+      )}
     </div>
+  );
+}
+
+const PURPOSE_LBL: Record<string, string> = {
+  vision: "画面字复核", organize: "整理", translate: "翻译", listen: "听音标注", asr: "云端语音识别", research: "资料/歌词检索",
+};
+const KIND_LBL: Record<string, string> = { openai: "API", agy: "agy", codex: "codex" };
+
+function fmtTok(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function UsageModal({ usage, onClose, onClear }: { usage: UsageStats; onClose: () => void; onClear: () => Promise<void> }) {
+  const t = usage.total;
+  const purposes = Object.entries(usage.by_purpose).sort((a, b) => b[1].total - a[1].total || b[1].calls - a[1].calls);
+  const models = Object.entries(usage.by_model).sort((a, b) => b[1].total - a[1].total || b[1].calls - a[1].calls);
+  return (
+    <Modal onClose={onClose} width={680}>
+      <div className="row" style={{ marginBottom: 10 }}>
+        <h3 style={{ margin: 0 }}>本集 Token 用量统计</h3>
+        <span className="sp" />
+        <button className="btn sm ghost" onClick={onClear}>清空统计</button>
+      </div>
+      <div className="row wrap" style={{ gap: 8, marginBottom: 12 }}>
+        <span className="chip">合计 <b>{fmtTok(t.total)}</b></span>
+        <span className="chip">输入 {fmtTok(t.input)}</span>
+        <span className="chip">输出 {fmtTok(t.output)}</span>
+        <span className="chip">真实请求 {t.calls} 次</span>
+        {t.cached > 0 && <span className="chip ok">缓存命中 {t.cached} 次</span>}
+        {(t.images ?? 0) > 0 && <span className="chip">图片 {t.images} 张</span>}
+        {(t.audio ?? 0) > 0 && <span className="chip">音频 {t.audio} 段</span>}
+      </div>
+      {(t.unreported ?? 0) > 0 && (
+        <div className="hint" style={{ marginBottom: 8 }}>注：有 {t.unreported} 次请求接口未返回 token 明细，已计入请求次数。</div>
+      )}
+      {purposes.length > 0 && (
+        <div style={{ marginBottom: 14 }}>
+          <b style={{ fontSize: 12.5 }}>按步骤</b>
+          <table className="tb" style={{ marginTop: 4 }}>
+            <thead><tr><th>步骤</th><th>请求 / 缓存</th><th>图片 / 音频</th><th>输入</th><th>输出</th><th>合计</th><th>占比</th></tr></thead>
+            <tbody>
+              {purposes.map(([k, b]) => (
+                <tr key={k}>
+                  <td>{PURPOSE_LBL[k] ?? k}</td>
+                  <td>{b.calls}{b.cached ? <span className="dim"> / {b.cached}</span> : null}</td>
+                  <td className="dim">{(b.images ?? 0) || (b.audio ?? 0) ? `${b.images ?? 0} 图 / ${b.audio ?? 0} 音` : "-"}</td>
+                  <td>{fmtTok(b.input)}</td>
+                  <td>{fmtTok(b.output)}</td>
+                  <td><b>{fmtTok(b.total)}</b></td>
+                  <td className="dim">{t.total > 0 ? `${Math.round((b.total / t.total) * 100)}%` : "-"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {models.length > 0 && (
+        <div style={{ marginBottom: 10 }}>
+          <b style={{ fontSize: 12.5 }}>按接口与模型</b>
+          <table className="tb" style={{ marginTop: 4 }}>
+            <thead><tr><th>接口</th><th>模型</th><th>请求 / 缓存</th><th>输入</th><th>输出</th><th>合计</th></tr></thead>
+            <tbody>
+              {models.map(([k, b]) => (
+                <tr key={k}>
+                  <td><span className="chip mini">{KIND_LBL[b.kind] ?? b.kind}</span> {b.provider || "默认"}</td>
+                  <td><code>{b.model}</code></td>
+                  <td>{b.calls}{b.cached ? <span className="dim"> / {b.cached}</span> : null}</td>
+                  <td>{fmtTok(b.input)}</td>
+                  <td>{fmtTok(b.output)}</td>
+                  <td><b>{fmtTok(b.total)}</b></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="hint">仅统计启用本功能后的新请求；命中 llm_cache 的请求不消耗配额，记在「缓存」列。</div>
+      <div className="row" style={{ marginTop: 12, justifyContent: "flex-end" }}>
+        <button className="btn pri" onClick={onClose}>关闭</button>
+      </div>
+    </Modal>
   );
 }

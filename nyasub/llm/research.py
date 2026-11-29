@@ -256,11 +256,14 @@ def _call_online_llm(cfg, system: str, prompt: str, cache_dir=None) -> tuple[dic
     ep = cfg.endpoint("organize")
     ep_kind = ep.get("kind", "openai")
     if ep_kind in ("agy", "codex") and ep.get("model"):
+        from ..core import usage as usage_mod
         from . import cli_backend
 
-        text, _ = cli_backend.call_cli(
+        text, u = cli_backend.call_cli(
             ep_kind, ep.get("command") or "", ep["model"], system, prompt, timeout=180.0, allow_web=True,
         )
+        proj_dir = Path(cache_dir).parent if cache_dir and Path(cache_dir).name == "llm_cache" else None
+        usage_mod.record(proj_dir, purpose="research", kind=ep_kind, provider=ep.get("name") or "", model=ep["model"], usage=u)
         return parse_json(text or ""), f"agent:{ep_kind}"
     if ep_kind == "openai" and "openrouter.ai" in (ep.get("base_url") or "") and ep.get("model"):
         c2 = cfg.model_copy(deep=True)

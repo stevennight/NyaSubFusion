@@ -288,7 +288,7 @@ def _chat_audio_agy(ep, path, fmt, seconds, user, effort="", images=None):
     for attempt in range(RETRIES + 1):
         check_cancel()
         try:
-            text, _ = cli_backend.call_cli(
+            text, u = cli_backend.call_cli(
                 "agy",
                 ep.get("command") or "",
                 ep["model"],
@@ -299,7 +299,7 @@ def _chat_audio_agy(ep, path, fmt, seconds, user, effort="", images=None):
                 effort=effort,
                 timeout=max(180.0, float(seconds) * 2.5),
             )
-            return text or ""
+            return text or "", u
         except Cancelled:
             raise
         except FatalLLMError as e:
@@ -319,10 +319,11 @@ def _chat_audio_agy(ep, path, fmt, seconds, user, effort="", images=None):
     raise AsrApiError(f"Antigravity CLI 语音识别多次失败：{last_err}") from last_err
 
 
-def _chat_audio(ep, path, fmt, language, seconds, context="", effort="", images=None, vocals_separated: bool = False, keep_fillers: bool = False):
+def _chat_audio(ep, path, fmt, language, seconds, context="", effort="", images=None, vocals_separated: bool = False, keep_fillers: bool = False, usage_dir=None):
     """多模态大模型（chat/completions + input_audio，或本机 Antigravity CLI）：返回 {"language", "segments": [...]}。
     context：节目说明（「资料」里填的，比如从网上贴的角色表），让模型写对人名（「犬川」不写成同一部剧里另一个人的「犬飼」）。
     images：可选参考画面拼图列表 [{"path", "label"}]。"""
+    from ..core import usage as usage_mod
     from ..llm.client import parse_json
 
     user = f"这段音频长 {seconds:.1f} 秒（{int(seconds // 60):02d}:{seconds % 60:05.2f}）。语言：{language or '请自动判断'}。"
@@ -334,7 +335,9 @@ def _chat_audio(ep, path, fmt, language, seconds, context="", effort="", images=
     if context.strip():
         user += CONTEXT_NOTE.format(context=context.strip())
     if ep.get("kind") == "agy":
-        text = _chat_audio_agy(ep, path, fmt, seconds, user, effort=effort, images=images)
+        text, u = _chat_audio_agy(ep, path, fmt, seconds, user, effort=effort, images=images)
+        usage_mod.record(usage_dir, purpose="asr", kind="agy", provider=ep.get("name") or "", model=ep.get("model") or "",
+                         usage=u, images=len(images or []), audio=1)
     else:
         b64 = base64.b64encode(Path(path).read_bytes()).decode()
         user_content: list[dict] = [{"type": "text", "text": user}]
@@ -369,6 +372,8 @@ def _chat_audio(ep, path, fmt, language, seconds, context="", effort="", images=
             resp = _with_retry(call)
         except _NoTimestamps as e:
             raise AsrApiError(f"语音识别接口报错：{e}") from e
+        usage_mod.record(usage_dir, purpose="asr", kind=ep.get("kind") or "openai", provider=ep.get("name") or "",
+                         model=ep.get("model") or "", usage=resp.get("usage"), images=len(images or []), audio=1)
         used = (resp.get("usage") or {}).get("prompt_tokens")
         text_tokens = (len(SYSTEM) + len(user)) * 1.5
         if used is not None and seconds >= GUARD_SECONDS and used < text_tokens + seconds * MIN_AUDIO_TOKENS:
@@ -659,7 +664,8 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
                 try:
                     resp, hit = _cached(cache_dir, key_of(path, extra),
                                         lambda: _chat_audio(ep, path, f, language, b - a, context, effort=effort,
-                                                            images=grids, vocals_separated=vocals_sep, keep_fillers=keep_fillers))
+                                                            images=grids, vocals_separated=vocals_sep, keep_fillers=keep_fillers,
+                                                            usage_dir=Path(cache_dir).parent if cache_dir and Path(cache_dir).name == "llm_cache" else None))
                 except _Truncated as e:
                     if b - a < SPLIT_MIN * 2:
                         raise AsrApiError(f"语音识别：{e}，这一块已经很短，没法再切") from e
