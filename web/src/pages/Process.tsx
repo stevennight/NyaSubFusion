@@ -237,7 +237,8 @@ function summary(id: StepId, val: (p: string) => unknown, langs: { code: string;
       return `${LLM_MODE[String(val("llm.mode") ?? "auto")]}${how}${val("llm.frames") ? " · 附画面" : ""}${val("llm.listen_audio") ? " · 听原声" : ""}`;
     }
     case "annotate": {
-      const n = ((val("render.profiles") as { layers: { annotate?: { kind: string } }[] }[]) ?? []).flatMap((p) => p.layers).filter((l) => l.annotate && l.annotate.kind !== "none").length;
+      const lays = (val("render.layouts") as Record<string, { layers?: { annotate?: { kind: string } }[] }>) ?? {};
+      const n = Object.values(lays).flatMap((l) => l.layers ?? []).filter((l) => l.annotate && l.annotate.kind !== "none").length;
       return n ? `${n} 个图层有注音` : "没有图层加注音";
     }
     case "render": return `${((val("render.profiles") as { enabled?: boolean }[]) ?? []).filter((p) => p.enabled !== false).length} 个字幕文件`;

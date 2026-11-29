@@ -94,31 +94,31 @@ size = 42
 color = "#FFE680"
 outline = 2.4
 
-# 输出方案：写了 [[render.profiles]] 就会替换掉内置方案。图层按画面中从上到下的顺序排列。
+# 版式（render.layouts）：决定图层顺序、样式、画面位置与对齐。
+# [render.layouts.song]
+# placement = "dock"
+# align = 7                         # 左上角（九宫格 1-9）
+# text_align = "start"              # 左对齐
+# layers = [
+#     { role = "original", show = "on", style = "sub" },
+#     { role = "translation", style = "main" },
+# ]
+
+# 输出方案（字幕文件）：指定默认版式与按字幕类型的版式映射（值设为 "off" 表示该文件不输出此类字幕）。
 [[render.profiles]]
 name = "bilingual"
 format = "ass"
 filename = "{stem}.{tr}.{ext}"   # 可用 {stem} {tr} {src} {ext} {name}
-info_mode = "near"               # 说明类：near 贴原文旁 / top 顶部 / off 不显示
-layers = [
-    { role = "translation", style = "main" },
-    { role = "original", show = "auto", style = "sub" },   # auto：画面上已有原文硬字幕时不重复显示
-]
-
-[[render.profiles]]
-name = "zh-en"
-format = "ass"
-filename = "{stem}.zh-en.{ext}"
-layers = [
-    { role = "translation", lang = "zh-Hans", style = "main" },
-    { role = "translation", lang = "en", style = "sub" },
-]
+default_layout = "bilingual"
+follow_cue_layout = true         # 是否响应审校页单条/单段手动指定的版式
+type_layouts = { info = "info", name = "info", title = "info" }
 
 [[render.profiles]]
 name = "translation"
 format = "srt"
-info_mode = "top"
-layers = [{ role = "translation", style = "main" }]
+default_layout = "translation"
+follow_cue_layout = false        # 纯译文 SRT 忽略单条版式覆盖，始终只输出译文
+type_layouts = { info = "info_top", name = "info_top", title = "info_top" }
 
 # 字幕来自广播（ARIB）时，另外输出一份原样的原文 ASS（<名>.ja-broadcast.ass）：位置、字号、颜色、背景、振假名照搬
 # [render]

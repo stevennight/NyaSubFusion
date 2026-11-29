@@ -6,12 +6,12 @@ import { OutputPage } from "../pages/Output";
 import { ProcessPage } from "../pages/Process";
 import { diffKeys, getKeys } from "../settingLabels";
 import { useStore } from "../store";
-import type { Cfg, Style } from "../types";
+import type { Cfg, Layout, Style } from "../types";
 import { PageGuard } from "./PageGuard";
 import { SyncDialog } from "./TemplateDialogs";
 
 export interface TplTarget { kind: "series" | "preset"; id: string }
-interface Loaded { title: string; raw: Cfg; effective: Cfg; factory: Record<string, Style> }
+interface Loaded { title: string; raw: Cfg; effective: Cfg; factory: Record<string, Style>; factoryLayouts: Record<string, Layout> }
 
 export function TemplateEditor({ target, onDone, embedded = false }: { target: TplTarget; onDone?: () => void; embedded?: boolean }) {
   const s = useStore();
@@ -22,13 +22,17 @@ export function TemplateEditor({ target, onDone, embedded = false }: { target: T
   const unsaved = useUnsaved();
   const load = async () => {
     const r = target.kind === "series" ? await api.seriesDoc(target.id) : await api.preset(target.id);
-    const d = { title: target.kind === "series" ? target.id : (r as { name: string }).name, raw: r.raw, effective: r.effective, factory: r.factory.styles };
+    const d = {
+      title: target.kind === "series" ? target.id : (r as { name: string }).name,
+      raw: r.raw, effective: r.effective, factory: r.factory.styles, factoryLayouts: r.factory.layouts ?? {},
+    };
     if (!snapshot.current) snapshot.current = r.effective;
     setDoc(d);
   };
   useEffect(() => { snapshot.current = null; load().catch((e) => s.setError(e.message)); }, [target.kind, target.id]);  // eslint-disable-line react-hooks/exhaustive-deps
   const cdoc = useMemo<ConfigDoc | null>(() => (doc ? {
-    kind: target.kind, title: doc.title, raw: doc.raw, effective: doc.effective, factory: doc.factory, onError: s.setError,
+    kind: target.kind, title: doc.title, raw: doc.raw, effective: doc.effective,
+    factory: doc.factory, factoryLayouts: doc.factoryLayouts, onError: s.setError,
     save: async (raw) => {
       const r = target.kind === "series" ? await api.putSeries(target.id, raw) : await api.putPreset(target.id, raw);
       setDoc((d) => d && { ...d, raw: r.raw, effective: r.effective });

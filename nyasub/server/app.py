@@ -625,7 +625,8 @@ def create_app(token: str | None = None) -> FastAPI:
         builtin = not preset_id.startswith(presets.USER)
         return {"id": preset_id, "name": presets.name_of(preset_id), "builtin": builtin,
                 "raw": config_mod.with_own_styles(raw, eff) if builtin else raw, "effective": eff.model_dump(mode="json"),
-                "factory": {"styles": {k: v.model_dump() for k, v in config_mod.DEFAULT_STYLES.items()}}}
+                "factory": {"styles": {k: v.model_dump() for k, v in config_mod.DEFAULT_STYLES.items()},
+                            "layouts": {k: v.model_dump() for k, v in config_mod.DEFAULT_LAYOUTS.items()}}}
 
     def _user_preset(preset_id):
         from .. import presets
@@ -729,7 +730,8 @@ def create_app(token: str | None = None) -> FastAPI:
         series = ({"name": name, "raw": config_mod.read_series(name),
                    "effective": config_mod.series_effective(name).model_dump(mode="json")} if name else None)
         return {"project": raw, "effective": cfg.model_dump(mode="json"), "files": files, "series": series,
-                "factory": {"styles": {k: v.model_dump() for k, v in config_mod.DEFAULT_STYLES.items()}}}
+                "factory": {"styles": {k: v.model_dump() for k, v in config_mod.DEFAULT_STYLES.items()},
+                            "layouts": {k: v.model_dump() for k, v in config_mod.DEFAULT_LAYOUTS.items()}}}
 
     def _owned(raw):
         """存之前写上整套样式和格式版本（没写样式时用现在合并出来的那套）。"""
@@ -947,7 +949,8 @@ def create_app(token: str | None = None) -> FastAPI:
                     pass
             eps.append(item)
         return {"name": name, "has_settings": bool(raw), "raw": raw, "effective": scfg.model_dump(mode="json"), "episodes": eps,
-                "factory": {"styles": {k: v.model_dump() for k, v in config_mod.DEFAULT_STYLES.items()}}}
+                "factory": {"styles": {k: v.model_dump() for k, v in config_mod.DEFAULT_STYLES.items()},
+                            "layouts": {k: v.model_dump() for k, v in config_mod.DEFAULT_LAYOUTS.items()}}}
 
     @app.put("/api/series/{name}")
     def put_series(name: str, body: dict = Body(...)):
@@ -1194,21 +1197,18 @@ def create_app(token: str | None = None) -> FastAPI:
         items = layout.build(cues, prof, run.cfg, run.src, tokens)
         px, py, used, placed = ass.place(items, prof, run.cfg.render.styles, aspect, boxes, fallback=run.cfg.render.fallback_style)
         out = []
-        lidx = {id(ly): i for i, ly in enumerate(prof.layers)}   # 每行属于第几个图层（界面上框出正在改的图层）
         for p in placed:
             it = p["item"]
-            base = {"kind": p["kind"], "start": it["start"], "end": it["end"], "sources": it.get("sources", []),
+            base = {"kind": p["kind"], "placement": p.get("placement", "bottom"), "layout": it.get("layout"),
+                    "start": it["start"], "end": it["end"], "sources": it.get("sources", []),
                     "cue": it.get("cue"), "moved": bool(it.get("pos")), "align": it.get("align")}
-            if p["kind"] == "info":
-                base.update(style=prof.info_style, lines=[layout.plain(l) for l in it["layers"][0][2]],
-                            top=bool(p.get("top")), an=p.get("an"), x=p.get("x"), y=p.get("y"),
-                            **({"vbox": p["vbox"], "vchars": p["vchars"]} if p.get("vchars") else {}))
-            elif p.get("vchars"):
+            if p.get("vchars"):
                 base.update(style=p.get("style") or it["layers"][0][0].style, type=it.get("type"),
                             x=p.get("x"), y=p.get("y"), vbox=p["vbox"], vchars=p["vchars"])
             else:
                 base.update(margin_v=p["margin_v"], type=it.get("type"), an=p.get("an"), x=p.get("x"), y=p.get("y"), rows=[
-                    {"style": r["ly"].style, "role": r["ly"].role, "layer": lidx.get(id(r["ly"]), -1), "chunks": [[t, rt] for t, rt, _, _ in r["chunks"]],
+                    {"style": r["ly"].style, "role": r["ly"].role, "layer": r["layer_idx"],
+                     "chunks": [[t, rt] for t, rt, _, _ in r["chunks"]],
                      "rsize": r["rsize"], "rcolor": r["ly"].annotate.color, "height": r["height"]} for r in p["rows"]])
             out.append(base)
         return {"profile": prof.name, "profiles": [x.name for x in profs], "px": px, "py": py,
@@ -1353,7 +1353,7 @@ def create_app(token: str | None = None) -> FastAPI:
                 raise HTTPException(400, "这条字幕没有这两段")
             EditStore(run.proj).set_fields(cid, fields)
             return _edit_result(pid, cid)
-        if body.get("action") in ("type", "show"):
+        if body.get("action") in ("type", "show", "layout"):
             n = len(segments.pieces(cue["orig"]["text"]))
             seg = int(body.get("seg", -1))
             if n < 2 or not 0 <= seg < n:
@@ -1366,7 +1366,8 @@ def create_app(token: str | None = None) -> FastAPI:
                 e["cues"][nid] = {**e["cues"].get(nid, {}), "type": body["type"]}
                 store.save(e)  # 拆出来 + 改类型算一次修改
                 return _edit_result(pid, nid)
-            key, val = ("parts_type", body.get("type")) if body["action"] == "type" else ("parts_show", body.get("show"))
+            act = body["action"]
+            key, val = ("parts_type", body.get("type")) if act == "type" else (("parts_show", body.get("show")) if act == "show" else ("parts_layout", body.get("layout")))
             lst = list(cue.get(key) or [None] * n)
             lst[seg] = val or None
             store.set_fields(cid, {key: lst if any(x is not None for x in lst) else None})

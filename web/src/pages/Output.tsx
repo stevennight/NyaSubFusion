@@ -1,4 +1,4 @@
-// 输出：左边一份清单（字幕文件 · 视频 · 样式 · 通用），右边编辑 + 预览。改了自动保存。
+// 输出：左边一份清单（字幕文件 · 视频 · 版式 · 样式 · 通用），右边编辑 + 预览。改了自动保存。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { Modal } from "../components/Modal";
@@ -6,8 +6,8 @@ import { lastPos, Player, type PlayerHandle } from "../components/Player";
 import { SaveChip, templateChange, useDoc, useDraft, useUnsaved, type ConfigDoc } from "../doc";
 import { usePreview } from "../hooks";
 import { useStore } from "../store";
-import type { Annotate, Cfg, LangInfo, Layer, PreviewHl, Profile, Style } from "../types";
-import { fmt, langName, pct, setIn, STAGE_LBL } from "../util";
+import type { Annotate, Cfg, LangInfo, Layer, Layout, PreviewHl, Profile, Style } from "../types";
+import { fmt, langName, pct, setIn, STAGE_LBL, TYPE_LBL } from "../util";
 
 type Video = {
   mode: "off" | "mux" | "burn"; profiles: string[]; keep_subs: boolean; fonts: string; encoder: string;
@@ -15,20 +15,35 @@ type Video = {
   bit_depth?: "auto" | "8" | "10"; color_709?: "off" | "auto" | "force"; resumable?: boolean; extra_args?: string; extra_vf?: string;
 };
 interface R {
-  profiles: Profile[]; styles: Record<string, Style>; strip_marks: string[]; video: Video;
-  broadcast: boolean; broadcast_font: string; fallback_style: string;
+  profiles: Profile[]; layouts: Record<string, Layout>; styles: Record<string, Style>;
+  strip_marks: string[]; video: Video;
+  broadcast: boolean; broadcast_font: string; fallback_style: string; fallback_layout: string;
 }
 type Upd = (f: (r: R) => R) => void;
 
-const KEYS: (keyof R)[] = ["profiles", "styles", "strip_marks", "video", "broadcast", "broadcast_font", "fallback_style"];
+const KEYS: (keyof R)[] = ["profiles", "layouts", "styles", "strip_marks", "video", "broadcast", "broadcast_font", "fallback_style", "fallback_layout"];
 const load = (doc: ConfigDoc): R => {
   const r = structuredClone(doc.effective.render ?? {});
-  return { ...r, strip_marks: r.strip_marks ?? ["➡"], fallback_style: r.fallback_style ?? "main", broadcast_font: r.broadcast_font ?? "" } as R;
+  return {
+    ...r,
+    layouts: r.layouts ?? {},
+    styles: r.styles ?? {},
+    strip_marks: r.strip_marks ?? ["➡"],
+    fallback_style: r.fallback_style ?? "main",
+    fallback_layout: r.fallback_layout ?? "bilingual",
+    broadcast_font: r.broadcast_font ?? "",
+  } as R;
 };
 const write = (raw: Cfg, r: R) => KEYS.reduce((out, k) => setIn(out, `render.${k}`, r[k]), raw);
 
 const ROLE_LBL = { original: "原文", translation: "译文", transliteration: "整行转写" } as const;
 const ANN_LBL: Record<string, string> = { none: "无", furigana: "振假名", pinyin: "拼音", zhuyin: "注音符号" };
+const PLACEMENT_LBL: Record<Layout["placement"], string> = { bottom: "常规底部", near: "贴原文旁", dock: "九宫格停靠" };
+const ALIGN_PRESETS: [number, string, string][] = [
+  [7, "↖ 左上", "画面左上角"], [8, "↑ 中上", "画面顶部正中"], [9, "↗ 右上", "画面右上角"],
+  [4, "← 左中", "画面左侧居中"], [5, "· 正中", "画面正中央"], [6, "→ 右中", "画面右侧居中"],
+  [1, "↙ 左下", "画面左下角"], [2, "↓ 中下", "画面底部正中"], [3, "↘ 右下", "画面右下角"],
+];
 const FONTS = ["Microsoft YaHei", "PingFang SC", "Yu Gothic", "Hiragino Sans", "Meiryo", "Yu Mincho", "Hiragino Mincho ProN", "BIZ UDGothic", "SimHei", "KaiTi", "Segoe UI", "Arial"];
 const FONTS_LBL: Record<string, string> = { subset: "嵌入字体（只含用到的字）", full: "嵌入完整字体", none: "不嵌入字体" };
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
@@ -48,16 +63,34 @@ const ENCODERS: [string, string][] = IS_MAC
       ["libx265", "H.265 · CPU"],
     ];
 const DEFAULT_ANN: Annotate = { kind: "none", scope: "all", easy_kanji: "grade2", known_words: [], numbers: false, script: "hiragana", tone: "mark", size: 0.5, color: "", srt: "paren" };
-// 新加的原文层和出厂的一样默认“自动”：画面上已经有这句硬字幕时不重复显示
 const newLayer = (role: Layer["role"], style: string): Layer => ({ role, lang: "", of: "original", show: role === "original" ? "auto" : "on", style, max_chars: 0, annotate: { ...DEFAULT_ANN }, tone: "mark" });
-const FACTORY_LBL: Record<string, string> = { main: "正文", sub: "小字", orig_main: "原文大字", info: "说明", translit: "转写" };
+const FACTORY_STYLE_LBL: Record<string, string> = { main: "正文", sub: "小字", orig_main: "原文大字", info: "说明", translit: "转写" };
+const FACTORY_LAYOUT_LBL: Record<string, string> = { bilingual: "双语正文", translation: "纯译文", info: "画面说明", info_top: "顶部说明", learn: "学语言" };
 
-/** 一个样式用在哪：图层 + 各 ASS 字幕文件的说明文字 */
-function usedBy(r: R, name: string) {
+function layoutSummary(ly: Layout | undefined): string {
+  if (!ly) return "未找到版式";
+  const ls = ly.layers.filter((x) => x.show !== "off").map((x) => ROLE_LBL[x.role]).join(" + ") || "没有图层";
+  const pos = ly.placement === "dock" ? (ALIGN_PRESETS.find(([a]) => a === ly.align)?.[1] ?? "停靠") : PLACEMENT_LBL[ly.placement];
+  return `${ls} · ${pos}`;
+}
+
+/** 一个版式用在哪：字幕文件的默认版式或类型映射 */
+function layoutUsedBy(r: R, name: string) {
   const out: { label: string; sel: string }[] = [];
   r.profiles.forEach((p, i) => {
-    p.layers.forEach((l) => { if (l.style === name) out.push({ label: `${p.name} › ${ROLE_LBL[l.role]}层`, sel: `f:${i}` }); });
-    if (p.format === "ass" && p.info_mode !== "off" && (p.info_style || "info") === name) out.push({ label: `${p.name} › 说明文字`, sel: `f:${i}` });
+    if (p.default_layout === name) out.push({ label: `${p.name} › 默认版式`, sel: `f:${i}` });
+    Object.entries(p.type_layouts ?? {}).forEach(([t, v]) => {
+      if (v === name) out.push({ label: `${p.name} › ${TYPE_LBL[t] ?? t}`, sel: `f:${i}` });
+    });
+  });
+  return out;
+}
+
+/** 一个样式用在哪：各版式的图层 */
+function styleUsedBy(r: R, name: string) {
+  const out: { label: string; sel: string }[] = [];
+  Object.entries(r.layouts).forEach(([lname, ly]) => {
+    ly.layers.forEach((l) => { if (l.style === name) out.push({ label: `版式「${lname}」 › ${ROLE_LBL[l.role]}层`, sel: `l:${lname}` }); });
   });
   return out;
 }
@@ -67,19 +100,30 @@ export function OutputPage() {
   const doc = useDoc();
   const { v: r, update, state } = useDraft(doc, load, write);
   const [sel, setSel] = useState("f:0");
-  const [li, setLi] = useState(0);   // 字幕文件里展开的图层（预览里框出来）
+  const [li, setLi] = useState(0);   // 版式里展开的图层（预览里框出来）
   if (!doc || !r) return <div className="empty">加载中…</div>;
   const [kind, key] = [sel.slice(0, 1), sel.slice(2)];
   const episode = doc.kind === "episode";
   const bc = episode ? s.summary?.broadcast : null;
-  const subsRead = s.summary?.broadcast_check !== "checking";   // 已经知道有没有广播字幕（没运行也会预先检查）
+  const subsRead = s.summary?.broadcast_check !== "checking";
   const fileIdx = kind === "f" && key !== "broadcast" ? Number(key) : -1;
   const prof = r.profiles[fileIdx];
-  // 预览哪个字幕文件：选中的；选了样式就找用到它的；否则第一个输出的 ASS
   const firstAss = r.profiles.find((p) => p.enabled && p.format === "ass") ?? r.profiles[0];
-  const previewName = prof?.name ?? (kind === "s" ? r.profiles[Number(usedBy(r, key)[0]?.sel.slice(2))]?.name : undefined)
+  const layoutProfIdx = kind === "l" ? Number(layoutUsedBy(r, key)[0]?.sel.slice(2)) : -1;
+  const styleLayoutKey = kind === "s" ? styleUsedBy(r, key)[0]?.sel.slice(2) : undefined;
+  const styleProfIdx = styleLayoutKey ? Number(layoutUsedBy(r, styleLayoutKey)[0]?.sel.slice(2)) : -1;
+  const previewName = prof?.name
+    ?? (kind === "l" && layoutProfIdx >= 0 ? r.profiles[layoutProfIdx]?.name : undefined)
+    ?? (kind === "s" && styleProfIdx >= 0 ? r.profiles[styleProfIdx]?.name : undefined)
     ?? (kind === "v" && key === "burn" && r.video.burn && r.video.burn !== "broadcast" ? r.video.burn : firstAss?.name);
   const ctx = { r, update, setSel, doc };
+  const curLayout = kind === "l" ? r.layouts[key] : undefined;
+  const hl: PreviewHl | undefined = kind === "l" && curLayout?.layers[li]
+    ? { layout: key, layer: li }
+    : kind === "s" ? { style: key } : undefined;
+  const hlLabel = kind === "l" && curLayout?.layers[li]
+    ? `版式「${key}」› ${ROLE_LBL[curLayout.layers[li].role]}层`
+    : kind === "s" ? `样式「${key}」` : "";
 
   return (
     <div className="page outpage"><div className="wide">
@@ -87,16 +131,15 @@ export function OutputPage() {
         <OutList {...ctx} sel={sel} bc={bc ?? null} subsRead={subsRead} state={state} />
         <div className="oed">
           <div className="col">
-            {kind === "f" && prof && <FileEditor {...ctx} i={fileIdx} li={li} setLi={setLi} />}
+            {kind === "f" && prof && <FileEditor {...ctx} i={fileIdx} />}
             {kind === "f" && key === "broadcast" && <BroadcastEditor {...ctx} bc={bc ?? null} subsRead={subsRead} />}
             {kind === "v" && <VideoEditor {...ctx} mode={key as "mux" | "burn"} bc={bc ?? null} />}
+            {kind === "l" && curLayout && <LayoutEditor {...ctx} name={key} li={li} setLi={setLi} />}
             {kind === "s" && r.styles[key] && <StyleEditor {...ctx} name={key} />}
             {kind === "g" && <CleanEditor {...ctx} />}
-            {((kind === "s" && !r.styles[key]) || (kind === "f" && key !== "broadcast" && !prof)) && <div className="card dim">在左边选一项</div>}
+            {((kind === "s" && !r.styles[key]) || (kind === "l" && !curLayout) || (kind === "f" && key !== "broadcast" && !prof)) && <div className="card dim">在左边选一项</div>}
           </div>
-          {episode ? <OutPreview profile={previewName} exportable={kind === "f" ? prof?.name : undefined}
-                                 hl={kind === "f" && prof?.layers[li] ? { layer: li } : kind === "s" ? { style: key } : undefined}
-                                 hlLabel={kind === "f" && prof?.layers[li] ? `${ROLE_LBL[prof.layers[li].role]}层` : kind === "s" ? `样式「${key}」` : ""} />
+          {episode ? <OutPreview profile={previewName} exportable={kind === "f" ? prof?.name : undefined} hl={hl} hlLabel={hlLabel} />
             : <div className="card dim" style={{ fontSize: 12.5 }}>预览要用一集的画面和字幕，打开一集时在「输出」里看。</div>}
         </div>
       </div>
@@ -117,29 +160,42 @@ function OutList({ r, update, setSel, doc, sel, bc, subsRead, state }: {
   r: R; update: Upd; setSel: (s: string) => void; doc: ConfigDoc; sel: string;
   bc: { file: string | null } | null; subsRead: boolean; state: "saved" | "pending" | "saving";
 }) {
-  // “＋ 新样式”菜单：浮在页面上（列表本身会滚动，放在里面会被裁掉、得往下滚才看得到），下面放不下就往上开
-  const [menu, setMenuAt] = useState<React.CSSProperties | null>(null);
-  const setMenu = (on: boolean, el?: HTMLElement) => {
-    if (!on || !el) return setMenuAt(null);
+  const [menu, setMenu] = useState<{ kind: "style" | "layout"; css: React.CSSProperties } | null>(null);
+  const openMenu = (kind: "style" | "layout", el: HTMLElement) => {
+    if (menu?.kind === kind) return setMenu(null);
     const rc = el.getBoundingClientRect();
     const below = window.innerHeight - rc.bottom - 12, above = rc.top - 12;
-    setMenuAt({ position: "fixed", left: rc.left, right: "auto", width: 250, overflow: "auto",
-      ...(below >= 360 || below >= above ? { top: rc.bottom + 4, bottom: "auto", maxHeight: below } : { top: "auto", bottom: window.innerHeight - rc.top + 4, maxHeight: above }) });
+    setMenu({
+      kind,
+      css: {
+        position: "fixed", left: rc.left, right: "auto", width: 260, overflow: "auto",
+        ...(below >= 360 || below >= above ? { top: rc.bottom + 4, bottom: "auto", maxHeight: below } : { top: "auto", bottom: window.innerHeight - rc.top + 4, maxHeight: above }),
+      },
+    });
   };
   useEffect(() => {
     if (!menu) return;
-    const close = (e: Event) => { if (!(e.target instanceof Element && e.target.closest(".menu"))) setMenuAt(null); };
+    const close = (e: Event) => { if (!(e.target instanceof Element && e.target.closest(".menu"))) setMenu(null); };
     window.addEventListener("scroll", close, true);
     window.addEventListener("resize", close);
     return () => { window.removeEventListener("scroll", close, true); window.removeEventListener("resize", close); };
   }, [menu]);
-  const [importing, setImporting] = useState(false);
-  const names = Object.keys(r.styles);
-  const inUse = names.filter((n) => usedBy(r, n).length || n === r.fallback_style);
-  const unused = names.filter((n) => !inUse.includes(n));
+  const [importing, setImporting] = useState<"style" | "layout" | null>(null);
+
+  const lNames = Object.keys(r.layouts);
+  const lInUse = lNames.filter((n) => layoutUsedBy(r, n).length || n === r.fallback_layout);
+  const lUnused = lNames.filter((n) => !lInUse.includes(n));
+  const curLayout = sel.startsWith("l:") ? sel.slice(2) : r.fallback_layout;
+  const freeLayoutName = (base: string) => { let n = 2; while (r.layouts[`${base}${n}`]) n++; return `${base}${n}`; };
+  const addLayout = (name: string, ly: Layout) => { update((x) => ({ ...x, layouts: { ...x.layouts, [name]: structuredClone(ly) } })); setSel(`l:${name}`); setMenu(null); };
+
+  const sNames = Object.keys(r.styles);
+  const sInUse = sNames.filter((n) => styleUsedBy(r, n).length || n === r.fallback_style);
+  const sUnused = sNames.filter((n) => !sInUse.includes(n));
   const curStyle = sel.startsWith("s:") ? sel.slice(2) : r.fallback_style;
-  const addStyle = (name: string, st: Style) => { update((x) => ({ ...x, styles: { ...x.styles, [name]: st } })); setSel(`s:${name}`); setMenu(false); };
-  const freeName = (base: string) => { let n = 2; while (r.styles[`${base}${n}`]) n++; return `${base}${n}`; };
+  const freeStyleName = (base: string) => { let n = 2; while (r.styles[`${base}${n}`]) n++; return `${base}${n}`; };
+  const addStyle = (name: string, st: Style) => { update((x) => ({ ...x, styles: { ...x.styles, [name]: st } })); setSel(`s:${name}`); setMenu(null); };
+
   const muxOn = r.video.mode === "mux", burnOn = r.video.mode === "burn";
   return (
     <div className="olist">
@@ -148,7 +204,7 @@ function OutList({ r, update, setSel, doc, sel, bc, subsRead, state }: {
         <div key={i} className={`oi${sel === `f:${i}` ? " sel" : ""}`} onClick={() => setSel(`f:${i}`)}>
           <Sw on={p.enabled} title={p.enabled ? "输出（点一下不输出）" : "不输出（点一下输出）"}
               onChange={(v) => update((x) => ({ ...x, profiles: x.profiles.map((q, j) => (j === i ? { ...q, enabled: v } : q)) }))} />
-          <div className="t">{p.name} <span className="dim">· {p.format.toUpperCase()}</span><small>{p.layers.map((l) => ROLE_LBL[l.role]).join(" + ") || "没有图层"}</small></div>
+          <div className="t">{p.name} <span className="dim">· {p.format.toUpperCase()}</span><small>{p.default_layout} · {layoutSummary(r.layouts[p.default_layout])}</small></div>
         </div>
       ))}
       <div className={`oi${sel === "f:broadcast" ? " sel" : ""}${doc.kind === "episode" && !bc ? " na" : ""}`} onClick={() => setSel("f:broadcast")}>
@@ -158,10 +214,15 @@ function OutList({ r, update, setSel, doc, sel, bc, subsRead, state }: {
         <div className="t">广播字幕原样 <span className="dim">· ASS</span><small>{doc.kind === "episode" && !bc ? (subsRead ? "这个视频没有广播字幕" : "正在检查…") : "日语原文，照搬电视上的样子"}</small></div>
       </div>
       <div className="oadd" onClick={() => {
-        const base = r.profiles[0];
         const name = (() => { let n = 2; while (r.profiles.some((p) => p.name === `新字幕${n}`)) n++; return `新字幕${n}`; })();
-        update((x) => ({ ...x, profiles: [...x.profiles, { ...(base ?? {}), name, enabled: true, format: "ass", filename: "{stem}.{name}.{ext}",
-          layers: [newLayer("translation", x.fallback_style)], info_mode: "near", info_style: "info", avoid_hardsub: true, max_lines: 2, min_duration: 1 } as Profile] }));
+        update((x) => ({
+          ...x,
+          profiles: [...x.profiles, {
+            name, enabled: true, format: "ass", filename: "{stem}.{name}.{ext}",
+            default_layout: x.fallback_layout, type_layouts: { info: "info", name: "info", title: "info" },
+            follow_cue_layout: true, avoid_hardsub: true, max_lines: 2, min_duration: 1, simultaneous: "stack",
+          }],
+        }));
         setSel(`f:${r.profiles.length}`);
       }}>＋ 新建字幕文件</div>
 
@@ -171,35 +232,62 @@ function OutList({ r, update, setSel, doc, sel, bc, subsRead, state }: {
       <div className={`oi${sel === "v:burn" ? " sel" : ""}`} onClick={() => setSel("v:burn")}>
         <span className={`dot ${burnOn ? "done" : "off"}`} /><div className="t">压制硬字幕<small>{burnOn ? "运行完自动" : "手动"}</small></div></div>
 
-      <div className="grp">样式</div>
-      {inUse.map((n) => <StyleItem key={n} r={r} name={n} sel={sel} setSel={setSel} doc={doc} />)}
-      {unused.length > 0 && (<>
+      <div className="grp">版式</div>
+      {lInUse.map((n) => <LayoutItem key={n} r={r} name={n} sel={sel} setSel={setSel} doc={doc} />)}
+      {lUnused.length > 0 && (<>
         <div className="grp" style={{ paddingTop: 4 }}>没在用
-          <span className="link" style={{ marginLeft: 8, letterSpacing: 0 }} title="删掉所有没在用的样式（出厂样式以后还能加回来）"
-                onClick={() => update((x) => ({ ...x, styles: Object.fromEntries(Object.entries(x.styles).filter(([k]) => !unused.includes(k))) }))}>清理</span></div>
-        {unused.map((n) => <StyleItem key={n} r={r} name={n} sel={sel} setSel={setSel} doc={doc} />)}
+          <span className="link" style={{ marginLeft: 8, letterSpacing: 0 }} title="删掉所有没在用的版式（出厂版式以后还能加回来）"
+                onClick={() => update((x) => ({ ...x, layouts: Object.fromEntries(Object.entries(x.layouts).filter(([k]) => !lUnused.includes(k))) }))}>清理</span></div>
+        {lUnused.map((n) => <LayoutItem key={n} r={r} name={n} sel={sel} setSel={setSel} doc={doc} />)}
       </>)}
       <div>
-        <div className="oadd" onClick={(e) => setMenu(!menu, e.currentTarget)}>＋ 新样式 ▾</div>
-        {menu && (
-          <div className="menu" style={menu} onMouseLeave={() => setMenu(false)}>
-            {r.styles[curStyle] && <div className="oi" onClick={() => addStyle(freeName(curStyle), { ...r.styles[curStyle] })}>复制「{curStyle}」</div>}
-            <div className="oi" onClick={() => { setMenu(false); setImporting(true); }}>从别的作品 / 预设 / 集导入…</div>
-            <div className="dim" style={{ fontSize: 11.5, padding: "6px 8px 2px" }}>从出厂样式添加</div>
-            {Object.entries(doc.factory).map(([k, f]) => (
-              <div key={k} className={`oi${r.styles[k] ? " na" : ""}`} onClick={() => addStyle(r.styles[k] ? freeName(k) : k, { ...f, base: k })}>
-                <Swatch st={f} /><div className="t">{k}<small>{FACTORY_LBL[k] ?? ""}{r.styles[k] ? " · 已有，会加成副本" : ""}</small></div>
+        <div className="oadd" onClick={(e) => openMenu("layout", e.currentTarget)}>＋ 新版式 ▾</div>
+        {menu?.kind === "layout" && (
+          <div className="menu" style={menu.css} onMouseLeave={() => setMenu(null)}>
+            <div className="oi" onClick={() => addLayout(freeLayoutName("版式"), {
+              layers: [newLayer("original", r.styles.sub ? "sub" : r.fallback_style), newLayer("translation", r.fallback_style)],
+              placement: "bottom", align: 2, text_align: "auto", vertical: "auto",
+            })}>新建空白版式</div>
+            {r.layouts[curLayout] && <div className="oi" onClick={() => addLayout(freeLayoutName(curLayout), { ...structuredClone(r.layouts[curLayout]), base: "" })}>复制「{curLayout}」</div>}
+            <div className="oi" onClick={() => { setMenu(null); setImporting("layout"); }}>从别的作品 / 预设 / 集导入…</div>
+            <div className="dim" style={{ fontSize: 11.5, padding: "6px 8px 2px" }}>从出厂版式添加</div>
+            {Object.entries(doc.factoryLayouts).map(([k, f]) => (
+              <div key={k} className={`oi${r.layouts[k] ? " na" : ""}`} onClick={() => addLayout(r.layouts[k] ? freeLayoutName(k) : k, { ...structuredClone(f), base: k })}>
+                <div className="t">{k}<small>{FACTORY_LAYOUT_LBL[k] ?? ""}{r.layouts[k] ? " · 已有，会加成副本" : ""}</small></div>
               </div>
             ))}
           </div>
         )}
       </div>
 
-      {importing && <ImportStyles r={r} doc={doc} onClose={() => setImporting(false)} onImport={(add, first) => {
-        update((x) => ({ ...x, styles: { ...x.styles, ...add } }));
-        setImporting(false);
-        if (first) setSel(`s:${first}`);
-      }} />}
+      <div className="grp">样式</div>
+      {sInUse.map((n) => <StyleItem key={n} r={r} name={n} sel={sel} setSel={setSel} doc={doc} />)}
+      {sUnused.length > 0 && (<>
+        <div className="grp" style={{ paddingTop: 4 }}>没在用
+          <span className="link" style={{ marginLeft: 8, letterSpacing: 0 }} title="删掉所有没在用的样式（出厂样式以后还能加回来）"
+                onClick={() => update((x) => ({ ...x, styles: Object.fromEntries(Object.entries(x.styles).filter(([k]) => !sUnused.includes(k))) }))}>清理</span></div>
+        {sUnused.map((n) => <StyleItem key={n} r={r} name={n} sel={sel} setSel={setSel} doc={doc} />)}
+      </>)}
+      <div>
+        <div className="oadd" onClick={(e) => openMenu("style", e.currentTarget)}>＋ 新样式 ▾</div>
+        {menu?.kind === "style" && (
+          <div className="menu" style={menu.css} onMouseLeave={() => setMenu(null)}>
+            {r.styles[curStyle] && <div className="oi" onClick={() => addStyle(freeStyleName(curStyle), { ...r.styles[curStyle] })}>复制「{curStyle}」</div>}
+            <div className="oi" onClick={() => { setMenu(null); setImporting("style"); }}>从别的作品 / 预设 / 集导入…</div>
+            <div className="dim" style={{ fontSize: 11.5, padding: "6px 8px 2px" }}>从出厂样式添加</div>
+            {Object.entries(doc.factory).map(([k, f]) => (
+              <div key={k} className={`oi${r.styles[k] ? " na" : ""}`} onClick={() => addStyle(r.styles[k] ? freeStyleName(k) : k, { ...f, base: k })}>
+                <Swatch st={f} /><div className="t">{k}<small>{FACTORY_STYLE_LBL[k] ?? ""}{r.styles[k] ? " · 已有，会加成副本" : ""}</small></div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {importing === "style" && <ImportItems kind="style" existing={r.styles} factory={doc.factory} doc={doc} onClose={() => setImporting(null)}
+        onImport={(add, first) => { update((x) => ({ ...x, styles: { ...x.styles, ...add } })); setImporting(null); if (first) setSel(`s:${first}`); }} />}
+      {importing === "layout" && <ImportItems kind="layout" existing={r.layouts} factory={doc.factoryLayouts} doc={doc} onClose={() => setImporting(null)}
+        onImport={(add, first) => { update((x) => ({ ...x, layouts: { ...x.layouts, ...add } })); setImporting(null); if (first) setSel(`l:${first}`); }} />}
 
       <div className="grp">通用</div>
       <div className={`oi${sel === "g:clean" ? " sel" : ""}`} onClick={() => setSel("g:clean")}>
@@ -208,8 +296,19 @@ function OutList({ r, update, setSel, doc, sel, bc, subsRead, state }: {
   );
 }
 
+function LayoutItem({ r, name, sel, setSel, doc }: { r: R; name: string; sel: string; setSel: (s: string) => void; doc: ConfigDoc }) {
+  const ly = r.layouts[name], n = layoutUsedBy(r, name).length;
+  const mod = doc.kind === "episode" && !!templateChange(doc, ["render", "layouts", name]);
+  return (
+    <div className={`oi${sel === `l:${name}` ? " sel" : ""}`} onClick={() => setSel(`l:${name}`)}>
+      <div className="t">{name}{name === r.fallback_layout && <span className="chip mini">兜底</span>}{mod && <span className="moddot" title="和模板不一样">●</span>}
+        <small>{layoutSummary(ly)}{n ? ` · 用在 ${n} 处` : ""}</small></div>
+    </div>
+  );
+}
+
 function StyleItem({ r, name, sel, setSel, doc }: { r: R; name: string; sel: string; setSel: (s: string) => void; doc: ConfigDoc }) {
-  const st = r.styles[name], n = usedBy(r, name).length;
+  const st = r.styles[name], n = styleUsedBy(r, name).length;
   const mod = doc.kind === "episode" && !!templateChange(doc, ["render", "styles", name]);
   return (
     <div className={`oi${sel === `s:${name}` ? " sel" : ""}`} onClick={() => setSel(`s:${name}`)}>
@@ -220,30 +319,35 @@ function StyleItem({ r, name, sel, setSel, doc }: { r: R; name: string; sel: str
   );
 }
 
-/** 从别处导入样式：作品默认设置、预设、库里的其他集。同名的可以覆盖或者加成副本。 */
-type Src = { id: string; label: string; group: string; load: () => Promise<Record<string, Style>> };
-function ImportStyles({ r, doc, onClose, onImport }: { r: R; doc: ConfigDoc; onClose: () => void; onImport: (add: Record<string, Style>, first?: string) => void }) {
+/** 从别处导入样式或版式：作品默认设置、预设、库里的其他集。 */
+type Src<T> = { id: string; label: string; group: string; load: () => Promise<Record<string, T>> };
+function ImportItems<T extends { base?: string }>({ kind, existing, factory, doc, onClose, onImport }: {
+  kind: "style" | "layout"; existing: Record<string, T>; factory: Record<string, T>; doc: ConfigDoc;
+  onClose: () => void; onImport: (add: Record<string, T>, first?: string) => void;
+}) {
   const s = useStore();
-  const [srcs, setSrcs] = useState<Src[]>([]);
+  const [srcs, setSrcs] = useState<Src<T>[]>([]);
   const [src, setSrc] = useState("");
-  const [styles, setStyles] = useState<Record<string, Style> | null>(null);
+  const [items, setItems] = useState<Record<string, T> | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [same, setSame] = useState<"copy" | "replace">("copy");
-  const stylesOf = (c: Cfg | undefined) => (c?.render?.styles ?? {}) as Record<string, Style>;
+  const field = kind === "style" ? "styles" : "layouts";
+  const lbl = kind === "style" ? "样式" : "版式";
+  const pickFrom = (c: Cfg | undefined) => (c?.render?.[field] ?? {}) as Record<string, T>;
   useEffect(() => {
     Promise.all([api.series(), api.presets(), api.projects()]).then(([sr, pr, pj]) => setSrcs([
       ...sr.filter((x) => x.settings && !(doc.kind === "series" && x.name === doc.title))
-        .map((x) => ({ id: `s:${x.name}`, label: x.name, group: "作品默认设置", load: () => api.seriesDoc(x.name).then((d) => stylesOf(d.effective)) })),
+        .map((x) => ({ id: `s:${x.name}`, label: x.name, group: "作品默认设置", load: () => api.seriesDoc(x.name).then((d) => pickFrom(d.effective)) })),
       ...pr.filter((x) => !(doc.kind === "preset" && x.name === doc.title))
-        .map((x) => ({ id: `p:${x.id}`, label: `${x.name}${x.builtin ? "" : "（我的）"}`, group: "预设", load: () => api.preset(x.id).then((d) => stylesOf(d.effective)) })),
+        .map((x) => ({ id: `p:${x.id}`, label: `${x.name}${x.builtin ? "" : "（我的）"}`, group: "预设", load: () => api.preset(x.id).then((d) => pickFrom(d.effective)) })),
       ...pj.filter((x) => x.exists && x.configured !== false && !(doc.kind === "episode" && x.id === s.pid))
-        .map((x) => ({ id: `e:${x.id}`, label: `${x.series ? `${x.series} › ` : ""}${x.name}`, group: "库里的集", load: () => api.config(x.id).then((c) => stylesOf(c.effective)) })),
+        .map((x) => ({ id: `e:${x.id}`, label: `${x.series ? `${x.series} › ` : ""}${x.name}`, group: "库里的集", load: () => api.config(x.id).then((c) => pickFrom(c.effective)) })),
     ])).catch((e) => s.setError(e.message));
   }, []);  // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const x = srcs.find((y) => y.id === src);
-    setStyles(null); setPicked([]);
-    if (x) x.load().then(setStyles).catch((e) => s.setError(e.message));
+    setItems(null); setPicked([]);
+    if (x) x.load().then(setItems).catch((e) => s.setError(e.message));
   }, [src]);  // eslint-disable-line react-hooks/exhaustive-deps
   const groups = [...new Set(srcs.map((x) => x.group))];
   const nameFor = (n: string, taken: Set<string>) => {
@@ -252,16 +356,21 @@ function ImportStyles({ r, doc, onClose, onImport }: { r: R; doc: ConfigDoc; onC
     return `${n}${k}`;
   };
   const go = () => {
-    if (!styles) return;
-    const taken = new Set(Object.keys(r.styles));
-    const add: Record<string, Style> = {};
+    if (!items) return;
+    const taken = new Set(Object.keys(existing));
+    const add: Record<string, T> = {};
     let first: string | undefined;
-    for (const n of picked) { const to = nameFor(n, taken); taken.add(to); add[to] = { ...styles[n], base: styles[n].base || (to !== n && doc.factory[n] ? n : undefined) }; first ??= to; }
+    for (const n of picked) {
+      const to = nameFor(n, taken);
+      taken.add(to);
+      add[to] = { ...structuredClone(items[n]), base: items[n].base || (to !== n && factory[n] ? n : undefined) };
+      first ??= to;
+    }
     onImport(add, first);
   };
-  const clash = picked.filter((n) => r.styles[n]).length;
+  const clash = picked.filter((n) => existing[n]).length;
   return <Modal onClose={onClose} width={620}>
-    <h3>导入样式</h3>
+    <h3>导入{lbl}</h3>
     <div className="kv" style={{ marginBottom: 10 }}>
       <span className="lbl">从</span>
       <select className="inp" value={src} onChange={(e) => setSrc(e.target.value)}>
@@ -269,24 +378,26 @@ function ImportStyles({ r, doc, onClose, onImport }: { r: R; doc: ConfigDoc; onC
         {groups.map((g) => <optgroup key={g} label={g}>{srcs.filter((x) => x.group === g).map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}</optgroup>)}
       </select>
     </div>
-    {src && !styles && <div className="dim">加载中…</div>}
-    {styles && (<>
-      <div className="row" style={{ marginBottom: 6 }}><span className="dim">勾选要导入的样式</span><span className="sp" />
-        <span className="link" onClick={() => setPicked(picked.length === Object.keys(styles).length ? [] : Object.keys(styles))}>{picked.length === Object.keys(styles).length ? "全不选" : "全选"}</span></div>
+    {src && !items && <div className="dim">加载中…</div>}
+    {items && (<>
+      <div className="row" style={{ marginBottom: 6 }}><span className="dim">勾选要导入的{lbl}</span><span className="sp" />
+        <span className="link" onClick={() => setPicked(picked.length === Object.keys(items).length ? [] : Object.keys(items))}>{picked.length === Object.keys(items).length ? "全不选" : "全选"}</span></div>
       <div className="usedby" style={{ maxHeight: 300, overflow: "auto" }}>
-        {Object.entries(styles).map(([n, st]) => (
+        {Object.entries(items).map(([n, it]) => (
           <label key={n} className="row" style={{ cursor: "pointer" }}>
             <input type="checkbox" checked={picked.includes(n)} onChange={(e) => setPicked(e.target.checked ? [...picked, n] : picked.filter((x) => x !== n))} />
-            <Swatch st={st} /><b style={{ fontWeight: 500 }}>{n}</b><span className="dim">{st.font} {st.size}</span>
-            {r.styles[n] && <span className="chip mini warn">这里已有同名</span>}
+            {kind === "style" && <Swatch st={it as unknown as Style} />}
+            <b style={{ fontWeight: 500 }}>{n}</b>
+            <span className="dim">{kind === "style" ? `${(it as unknown as Style).font} ${(it as unknown as Style).size}` : layoutSummary(it as unknown as Layout)}</span>
+            {existing[n] && <span className="chip mini warn">这里已有同名</span>}
           </label>
         ))}
-        {!Object.keys(styles).length && <div className="dim">那里没有样式。</div>}
+        {!Object.keys(items).length && <div className="dim">那里没有{lbl}。</div>}
       </div>
       {clash > 0 && <div className="kv" style={{ marginTop: 10 }}><span className="lbl">同名的</span>
         <div className="seg"><button className={same === "copy" ? "on" : ""} onClick={() => setSame("copy")}>加成副本（改个名）</button>
           <button className={same === "replace" ? "on" : ""} onClick={() => setSame("replace")}>覆盖这里的</button></div></div>}
-      <div className="hint" style={{ marginTop: 8 }}>导入的是那边现在的样子，之后两边各自独立。{same === "replace" && clash ? "覆盖后用这些样式的图层会马上变成导入的样子。" : ""}</div>
+      <div className="hint" style={{ marginTop: 8 }}>导入的是那边现在的样子，之后两边各自独立。</div>
     </>)}
     <div className="row" style={{ marginTop: 12, justifyContent: "flex-end" }}>
       <button className="btn" onClick={onClose}>取消</button>
@@ -296,63 +407,39 @@ function ImportStyles({ r, doc, onClose, onImport }: { r: R; doc: ConfigDoc; onC
 }
 
 // ---------------- 字幕文件 ----------------
-function FileEditor({ r, update, setSel, doc, i, li, setLi }: {
-  r: R; update: Upd; setSel: (s: string) => void; doc: ConfigDoc; i: number; li: number; setLi: (k: number) => void;
+function FileEditor({ r, update, setSel, doc, i }: {
+  r: R; update: Upd; setSel: (s: string) => void; doc: ConfigDoc; i: number;
 }) {
   const s = useStore();
   const p = r.profiles[i];
   const [name, setName] = useState(p.name);
-  useEffect(() => { setName(p.name); setLi(0); }, [i]);  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setName(p.name); }, [i]);  // eslint-disable-line react-hooks/exhaustive-deps
   const src = s.data?.src ?? String(doc.effective.project?.source ?? "auto");
   const targets: string[] = s.data?.targets ?? doc.effective.project?.targets ?? [];
-  const pack = (code: string) => s.langs.find((x) => x.code === code);
   const updP = (patch: Partial<Profile>) => update((x) => ({ ...x, profiles: x.profiles.map((q, j) => (j === i ? { ...q, ...patch } : q)) }));
-  const updLayers = (layers: Layer[]) => updP({ layers });
-  const layer = p.layers[li];
-  const layerLang = (l: Layer) => (l.role === "original" ? src : l.role === "translation" ? l.lang || targets[0] : l.of === "original" ? src : l.of);
   const rename = () => {
     const n = name.trim();
     if (!n || n === p.name) { setName(p.name); return; }
     if (r.profiles.some((q, j) => j !== i && q.name === n)) { s.toast(`已经有叫「${n}」的字幕文件了`); setName(p.name); return; }
     const old = p.name;
-    update((x) => ({ ...x, profiles: x.profiles.map((q, j) => (j === i ? { ...q, name: n } : q)),
-      video: { ...x.video, profiles: x.video.profiles.map((v) => (v === old ? n : v)), default: x.video.default === old ? n : x.video.default, burn: x.video.burn === old ? n : x.video.burn } }));
+    update((x) => ({
+      ...x,
+      profiles: x.profiles.map((q, j) => (j === i ? { ...q, name: n } : q)),
+      video: { ...x.video, profiles: x.video.profiles.map((v) => (v === old ? n : v)), default: x.video.default === old ? n : x.video.default, burn: x.video.burn === old ? n : x.video.burn },
+    }));
   };
   const stem = (s.summary?.name ?? "视频名").replace(/\.[^.]+$/, "");
-  const trLang = p.layers.find((l) => l.role === "translation")?.lang || targets[0] || "";
+  const dlay = r.layouts[p.default_layout] ?? r.layouts[r.fallback_layout];
+  const trLang = dlay?.layers.find((l) => l.role === "translation")?.lang || targets[0] || "";
   const fname = p.filename.replace("{stem}", stem).replace("{tr}", trLang).replace("{src}", src).replace("{ext}", p.format).replace("{name}", p.name);
-  const moveTo = (k: number, to: number) => {
-    if (to < 0 || to >= p.layers.length || to === k) return;
-    const ls = [...p.layers];
-    const [m] = ls.splice(k, 1);
-    ls.splice(to, 0, m);
-    updLayers(ls);
-    setLi(to);
+  const layoutNames = Object.keys(r.layouts);
+  const tmap = p.type_layouts ?? {};
+  const setTypeLayout = (typ: string, val: string) => {
+    const next = { ...tmap };
+    if (!val) delete next[typ];
+    else next[typ] = val;
+    updP({ type_layouts: next });
   };
-  // 拖动图层排序（用指针事件：桌面版接管了文件拖放，HTML5 拖放在 Windows 上收不到）
-  const rows = useRef<(HTMLDivElement | null)[]>([]);
-  const [drag, setDrag] = useState<{ k: number; to: number } | null>(null);
-  const startDrag = (k: number, e: React.PointerEvent) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    let to = k;
-    setDrag({ k, to });
-    const move = (ev: PointerEvent) => {
-      const i = rows.current.slice(0, p.layers.length).findIndex((el) => { const rc = el?.getBoundingClientRect(); return rc && ev.clientY < rc.top + rc.height / 2; });
-      to = i < 0 ? p.layers.length : i;   // 插到第 to 个前面
-      setDrag({ k, to });
-    };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      setDrag(null);
-      moveTo(k, to > k ? to - 1 : to);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-  };
-  const dropLine = (k: number) => !!drag && drag.to === k && drag.to !== drag.k && drag.to !== drag.k + 1;
-  const styleNames = Object.keys(r.styles);
   return (<>
     <div className="card">
       <div className="row" style={{ marginBottom: 12 }}>
@@ -366,8 +453,11 @@ function FileEditor({ r, update, setSel, doc, i, li, setLi }: {
         }}>复制</button>
         <button className="btn sm ghost" disabled={r.profiles.length <= 1} onClick={() => {
           if (!confirm(`删除字幕文件「${p.name}」？`)) return;
-          update((x) => ({ ...x, profiles: x.profiles.filter((_, j) => j !== i),
-            video: { ...x.video, profiles: x.video.profiles.filter((v) => v !== p.name), default: x.video.default === p.name ? "" : x.video.default, burn: x.video.burn === p.name ? "" : x.video.burn } }));
+          update((x) => ({
+            ...x,
+            profiles: x.profiles.filter((_, j) => j !== i),
+            video: { ...x.video, profiles: x.video.profiles.filter((v) => v !== p.name), default: x.video.default === p.name ? "" : x.video.default, burn: x.video.burn === p.name ? "" : x.video.burn },
+          }));
           setSel("f:0");
         }}>删除</button>
       </div>
@@ -383,9 +473,174 @@ function FileEditor({ r, update, setSel, doc, i, li, setLi }: {
     </div>
 
     <div className="card">
-      <div className="row" style={{ marginBottom: 8 }}><h3 style={{ margin: 0 }}>图层</h3><span className="hint">从上到下 = 画面中从上到下</span></div>
-      <div className={`stack${drag ? " dragging" : ""}${dropLine(p.layers.length) ? " drop-end" : ""}`}>
-        {p.layers.map((l, k) => (
+      <h3>版式映射</h3>
+      <div className="kv">
+        <span className="lbl">默认版式</span>
+        <div className="col" style={{ gap: 3 }}>
+          <div className="row">
+            <select className="inp" value={p.default_layout} onChange={(e) => updP({ default_layout: e.target.value })}>
+              {!r.layouts[p.default_layout] && <option value={p.default_layout}>{p.default_layout}（没有这个版式）</option>}
+              {layoutNames.map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+            <span className="link" onClick={() => setSel(`l:${r.layouts[p.default_layout] ? p.default_layout : r.fallback_layout}`)}>编辑这个版式 →</span>
+          </div>
+          <span className="hint">{layoutSummary(dlay)}</span>
+        </div>
+        <span className="lbl">单条覆盖</span>
+        <label className="row">
+          <input type="checkbox" checked={p.follow_cue_layout ?? true} onChange={(e) => updP({ follow_cue_layout: e.target.checked })} />
+          响应审校页里给单条 / 单段手动指定的版式<span className="dim">（纯译文 SRT 建议关闭）</span>
+        </label>
+      </div>
+      <div style={{ marginTop: 12 }}>
+        <div className="row" style={{ marginBottom: 6 }}>
+          <b style={{ fontSize: 12.5 }}>按字幕类型映射</b>
+          <span className="hint">为歌词、旁白、说明等类型指定专用版式，或设为不输出</span>
+        </div>
+        <div className="kv" style={{ gridTemplateColumns: "84px 1fr", gap: "6px 10px" }}>
+          {Object.entries(TYPE_LBL).map(([typ, lbl]) => {
+            const v = tmap[typ] ?? "";
+            return (
+              <div key={typ} style={{ display: "contents" }}>
+                <span className="lbl">{lbl}</span>
+                <div className="row">
+                  <select className="inp" style={{ minWidth: 180 }} value={v} onChange={(e) => setTypeLayout(typ, e.target.value)}>
+                    <option value="">跟随默认（{p.default_layout}）</option>
+                    {v && v !== "off" && !r.layouts[v] && <option value={v}>{v}（没有这个版式）</option>}
+                    {layoutNames.map((n) => <option key={n} value={n}>{n} · {layoutSummary(r.layouts[n])}</option>)}
+                    <option value="off">不输出</option>
+                  </select>
+                  {v && v !== "off" && r.layouts[v] && <span className="link" onClick={() => setSel(`l:${v}`)}>编辑 →</span>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+
+    <div className="card">
+      <h3>排版</h3>
+      <div className="kv">
+        <span className="lbl">最多行数</span>
+        <div className="seg">{[1, 2, 3].map((n) => <button key={n} className={p.max_lines === n ? "on" : ""} onClick={() => updP({ max_lines: n })}>{n}</button>)}</div>
+        <span className="lbl">避开硬字幕</span>
+        <label className="row"><input type="checkbox" checked={p.avoid_hardsub} onChange={(e) => updP({ avoid_hardsub: e.target.checked })} />画面下方已经有字时，常规底部字幕往上让</label>
+        <span className="lbl">同时出现</span>
+        <div className="row">
+          <div className="seg">{([["stack", "分开显示"], ["merge", "合成一屏"]] as const).map(([v, t]) =>
+            <button key={v} className={(p.simultaneous ?? "stack") === v ? "on" : ""} onClick={() => updP({ simultaneous: v })}>{t}</button>)}</div>
+          <span className="hint">{(p.simultaneous ?? "stack") === "stack" ? "几条几乎同时开始时，每条单独一块、上下错开" : "放在同一屏里，每条的译文和原文仍挨在一起"}</span>
+        </div>
+      </div>
+    </div>
+  </>);
+}
+
+// ---------------- 版式 ----------------
+function LayoutEditor({ r, update, setSel, doc, name, li, setLi }: {
+  r: R; update: Upd; setSel: (s: string) => void; doc: ConfigDoc; name: string; li: number; setLi: (k: number) => void;
+}) {
+  const s = useStore();
+  const ly = r.layouts[name];
+  const [nm, setNm] = useState(name);
+  const [del, setDel] = useState(false);
+  useEffect(() => { setNm(name); setLi(0); }, [name]);  // eslint-disable-line react-hooks/exhaustive-deps
+  const src = s.data?.src ?? String(doc.effective.project?.source ?? "auto");
+  const targets: string[] = s.data?.targets ?? doc.effective.project?.targets ?? [];
+  const pack = (code: string) => s.langs.find((x) => x.code === code);
+  const used = layoutUsedBy(r, name);
+  const fb = name === r.fallback_layout;
+  const facKey = ly.base && doc.factoryLayouts[ly.base] ? ly.base : doc.factoryLayouts[name] ? name : "";
+  const fac = facKey ? doc.factoryLayouts[facKey] : null;
+  const upd = (patch: Partial<Layout>) => update((x) => ({ ...x, layouts: { ...x.layouts, [name]: { ...x.layouts[name], ...patch } } }));
+  const updLayers = (layers: Layer[]) => upd({ layers });
+  const unsaved = useUnsaved();
+  const tplLayouts = doc.template?.effective?.render?.layouts as Record<string, Layout> | undefined;
+  const tplHas = !!tplLayouts?.[name];
+  const tplMod = doc.kind === "episode" && !!templateChange(doc, ["render", "layouts", name]);
+  const layer = ly.layers[li];
+  const layerLang = (l: Layer) => (l.role === "original" ? src : l.role === "translation" ? l.lang || targets[0] : l.of === "original" ? src : l.of);
+  const styleNames = Object.keys(r.styles);
+
+  const rename = () => {
+    const n = nm.trim();
+    if (n === name) return;
+    if (!n || n.includes(",") || n === "off") { s.toast("版式名不能是空的、不能有逗号，也不能叫 off"); setNm(name); return; }
+    if (r.layouts[n]) { s.toast(`已经有叫「${n}」的版式了`); setNm(name); return; }
+    update((x) => renameLayout(x, name, n));
+    setSel(`l:${n}`);
+  };
+  const moveTo = (k: number, to: number) => {
+    if (to < 0 || to >= ly.layers.length || to === k) return;
+    const ls = [...ly.layers];
+    const [m] = ls.splice(k, 1);
+    ls.splice(to, 0, m);
+    updLayers(ls);
+    setLi(to);
+  };
+  const rows = useRef<(HTMLDivElement | null)[]>([]);
+  const [drag, setDrag] = useState<{ k: number; to: number } | null>(null);
+  const startDrag = (k: number, e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    let to = k;
+    setDrag({ k, to });
+    const move = (ev: PointerEvent) => {
+      const idx = rows.current.slice(0, ly.layers.length).findIndex((el) => { const rc = el?.getBoundingClientRect(); return rc && ev.clientY < rc.top + rc.height / 2; });
+      to = idx < 0 ? ly.layers.length : idx;
+      setDrag({ k, to });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setDrag(null);
+      moveTo(k, to > k ? to - 1 : to);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+  const dropLine = (k: number) => !!drag && drag.to === k && drag.to !== drag.k && drag.to !== drag.k + 1;
+  const isVert = ly.vertical === "vertical";
+  const textAlignOpts: [Layout["text_align"], string][] = isVert
+    ? [["auto", "默认"], ["start", "顶对齐"], ["center", "居中"], ["end", "底对齐"]]
+    : [["auto", "默认"], ["start", "左对齐"], ["center", "居中"], ["end", "右对齐"]];
+
+  return (<>
+    <div className="card">
+      <div className="row" style={{ marginBottom: 12 }}>
+        <h2 className="ed-title">版式</h2>
+        {fb && <span className="chip">兜底版式</span>}
+        <span className="sp" />
+        <button className="btn sm" onClick={() => { let n = 2; while (r.layouts[`${name}${n}`]) n++; update((x) => ({ ...x, layouts: { ...x.layouts, [`${name}${n}`]: { ...structuredClone(ly), base: "" } } })); setSel(`l:${name}${n}`); }}>复制</button>
+        <button className="btn sm ghost" disabled={fb} title={fb ? "字幕文件找不到版式时用它。先把别的版式设成兜底，才能删这个" : ""} onClick={() => setDel(true)}>删除</button>
+      </div>
+      <div className="kv">
+        <span className="lbl">名字</span>
+        <div className="col" style={{ gap: 3 }}>
+          <input className="inp" style={{ maxWidth: 220 }} value={nm} onChange={(e) => setNm(e.target.value)} onBlur={rename} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+          <span className="hint">可以用中文（如“歌词”“旁白”），不能有逗号。改名时，引用它的字幕文件一起改。</span>
+        </div>
+        <span className="lbl">来自</span>
+        <span className="muted">{fac ? `出厂版式「${facKey}」${FACTORY_LAYOUT_LBL[facKey] ? `（${FACTORY_LAYOUT_LBL[facKey]}）` : ""}` : "自己新建"}</span>
+      </div>
+      <div className="row wrap restore">
+        <span className="dim">恢复：</span>
+        {doc.kind === "episode" && doc.template?.kind && (
+          <button className={`btn sm${tplMod ? " tplb" : ""}`} disabled={!tplHas || !tplMod || unsaved}
+                  title={!tplHas ? "模板里没有这个版式" : !tplMod ? "和模板里一样" : "变回模板里的样子"}
+                  onClick={() => doc.applyTemplate?.([["render", "layouts", name]], "episode")}>恢复成模板里的样子</button>)}
+        <button className="btn sm" disabled={!fac} title={fac ? "变回软件自带的样子（名字不变）" : "自己新建的版式没有出厂值"}
+                onClick={() => fac && upd({ ...structuredClone(fac), base: facKey === name ? "" : facKey })}>恢复出厂{fac ? `（${facKey}）` : ""}</button>
+        <span className="sp" />
+        {!fb && <button className="btn sm ghost" onClick={() => update((x) => ({ ...x, fallback_layout: name }))}>设为兜底版式</button>}
+      </div>
+    </div>
+
+    <div className="card">
+      <div className="row" style={{ marginBottom: 8 }}><h3 style={{ margin: 0 }}>图层</h3><span className="hint">从上到下 = 画面中从上到下（拖动左侧把手可调换原文/译文顺序）</span></div>
+      <div className={`stack${drag ? " dragging" : ""}${dropLine(ly.layers.length) ? " drop-end" : ""}`}>
+        {ly.layers.map((l, k) => (
           <div key={k} ref={(el) => { rows.current[k] = el; }} className={`lay${k === li ? " sel" : ""}${drag?.k === k ? " moving" : ""}${dropLine(k) ? " drop-before" : ""}`}>
             <div className="lh" onClick={() => setLi(k)}>
               <span className="grip" tabIndex={0} title="拖动调整上下顺序（也可以选中后按 ↑ ↓）" onPointerDown={(e) => startDrag(k, e)} onClick={(e) => e.stopPropagation()}
@@ -397,9 +652,9 @@ function FileEditor({ r, update, setSel, doc, i, li, setLi }: {
               <div className="seg" onClick={(e) => e.stopPropagation()}>
                 {(l.role === "original" ? (["on", "auto", "off"] as const) : (["on", "off"] as const)).map((v) =>
                   <button key={v} className={l.show === v ? "on" : ""} title={v === "auto" ? "画面上已经有原文硬字幕时不重复显示" : ""}
-                          onClick={() => updLayers(p.layers.map((x, m) => (m === k ? { ...x, show: v } : x)))}>{{ on: "开", auto: "自动", off: "关" }[v]}</button>)}
+                          onClick={() => updLayers(ly.layers.map((x, m) => (m === k ? { ...x, show: v } : x)))}>{{ on: "开", auto: "自动", off: "关" }[v]}</button>)}
               </div>
-              <button className="del" title="删除图层" onClick={(e) => { e.stopPropagation(); updLayers(p.layers.filter((_, m) => m !== k)); setLi(0); }}>×</button>
+              <button className="del" title="删除图层" onClick={(e) => { e.stopPropagation(); updLayers(ly.layers.filter((_, m) => m !== k)); setLi(0); }}>×</button>
             </div>
             {k === li && layer && (
               <div className="lb">
@@ -407,78 +662,135 @@ function FileEditor({ r, update, setSel, doc, i, li, setLi }: {
                   {l.role === "translation" && (<><span className="lbl">语言</span>
                     <select className="inp" value={l.lang || targets[0] || ""} onChange={(e) => {
                       const pk = pack(e.target.value);
-                      updLayers(p.layers.map((x, m) => (m === k ? { ...x, lang: e.target.value, annotate: pk?.annotations.includes(x.annotate.kind) ? x.annotate : { ...x.annotate, kind: "none" } } : x)));
+                      updLayers(ly.layers.map((x, m) => (m === k ? { ...x, lang: e.target.value, annotate: pk?.annotations.includes(x.annotate.kind) ? x.annotate : { ...x.annotate, kind: "none" } } : x)));
                     }}>{targets.map((t) => <option key={t} value={t}>{langName(t, s.langs)}</option>)}</select></>)}
                   {l.role === "original" && (<><span className="lbl">语言</span><span className="muted">{src === "auto" ? "源语言（自动判断）" : `${langName(src, s.langs)}（源语言）`}</span></>)}
                   {l.role === "transliteration" && (<><span className="lbl">转写对象</span>
-                    <select className="inp" value={l.of} onChange={(e) => updLayers(p.layers.map((x, m) => (m === k ? { ...x, of: e.target.value } : x)))}>
+                    <select className="inp" value={l.of} onChange={(e) => updLayers(ly.layers.map((x, m) => (m === k ? { ...x, of: e.target.value } : x)))}>
                       {[["original", src], ...targets.map((t) => [t, t])].filter(([, c]) => pack(c)?.translit).map(([v, c]) =>
                         <option key={v} value={v}>{v === "original" ? "原文" : "译文"}（{langName(c, s.langs)}）→ {pack(c)?.translit}</option>)}
                     </select>
                     {pack(layerLang(l))?.code.startsWith("zh") && (<><span className="lbl">声调</span>
                       <div className="seg">{([["mark", "pīn"], ["number", "pin1"], ["none", "pin"]] as const).map(([v, t]) =>
-                        <button key={v} className={l.tone === v ? "on" : ""} onClick={() => updLayers(p.layers.map((x, m) => (m === k ? { ...x, tone: v } : x)))}>{t}</button>)}</div></>)}</>)}
+                        <button key={v} className={l.tone === v ? "on" : ""} onClick={() => updLayers(ly.layers.map((x, m) => (m === k ? { ...x, tone: v } : x)))}>{t}</button>)}</div></>)}</>)}
                   <span className="lbl">样式</span>
                   <div className="row">
-                    <select className="inp" value={l.style} onChange={(e) => updLayers(p.layers.map((x, m) => (m === k ? { ...x, style: e.target.value } : x)))}>
+                    <select className="inp" value={l.style} onChange={(e) => updLayers(ly.layers.map((x, m) => (m === k ? { ...x, style: e.target.value } : x)))}>
                       {!r.styles[l.style] && <option value={l.style}>{l.style}（没有这个样式）</option>}
                       {styleNames.map((n) => <option key={n} value={n}>{n}</option>)}
                     </select>
                     <span className="link" onClick={() => setSel(`s:${r.styles[l.style] ? l.style : r.fallback_style}`)}>编辑这个样式 →</span>
                   </div>
                   {l.role !== "transliteration" && (<><span className="lbl">每行字数</span>
-                    <div className="row"><input type="range" min={0} max={60} value={l.max_chars} onChange={(e) => updLayers(p.layers.map((x, m) => (m === k ? { ...x, max_chars: Number(e.target.value) } : x)))} />
+                    <div className="row"><input type="range" min={0} max={60} value={l.max_chars} onChange={(e) => updLayers(ly.layers.map((x, m) => (m === k ? { ...x, max_chars: Number(e.target.value) } : x)))} />
                       <span className="dim" style={{ width: 70 }}>{l.max_chars || "语言默认"}</span></div></>)}
                 </div>
                 {l.role !== "transliteration" && <AnnotateBox layer={l} pack={pack(layerLang(l) ?? "")} baseColor={r.styles[l.style]?.color ?? "#ffffff"}
-                  onChange={(a) => updLayers(p.layers.map((x, m) => (m === k ? { ...x, annotate: { ...x.annotate, ...a } } : x)))} />}
+                  onChange={(a) => updLayers(ly.layers.map((x, m) => (m === k ? { ...x, annotate: { ...x.annotate, ...a } } : x)))} />}
               </div>
             )}
           </div>
         ))}
       </div>
       <div className="row wrap" style={{ marginTop: 8 }}>
-        <button className="btn sm" onClick={() => { updLayers([...p.layers, newLayer("translation", r.fallback_style)]); setLi(p.layers.length); }}>＋ 译文层</button>
-        <button className="btn sm" onClick={() => { updLayers([...p.layers, newLayer("original", r.styles.sub ? "sub" : r.fallback_style)]); setLi(p.layers.length); }}>＋ 原文层</button>
-        <button className="btn sm" onClick={() => { updLayers([...p.layers, newLayer("transliteration", r.styles.translit ? "translit" : r.fallback_style)]); setLi(p.layers.length); }}>＋ 转写层</button>
+        <button className="btn sm" onClick={() => { updLayers([...ly.layers, newLayer("translation", r.fallback_style)]); setLi(ly.layers.length); }}>＋ 译文层</button>
+        <button className="btn sm" onClick={() => { updLayers([...ly.layers, newLayer("original", r.styles.sub ? "sub" : r.fallback_style)]); setLi(ly.layers.length); }}>＋ 原文层</button>
+        <button className="btn sm" onClick={() => { updLayers([...ly.layers, newLayer("transliteration", r.styles.translit ? "translit" : r.fallback_style)]); setLi(ly.layers.length); }}>＋ 转写层</button>
       </div>
     </div>
 
     <div className="card">
-      <h3>排版</h3>
+      <h3>位置与排布</h3>
       <div className="kv">
-        <span className="lbl">最多行数</span>
-        <div className="seg">{[1, 2, 3].map((n) => <button key={n} className={p.max_lines === n ? "on" : ""} onClick={() => updP({ max_lines: n })}>{n}</button>)}</div>
-        <span className="lbl">避开硬字幕</span>
-        <label className="row"><input type="checkbox" checked={p.avoid_hardsub} onChange={(e) => updP({ avoid_hardsub: e.target.checked })} />画面下方已经有字时，字幕往上让</label>
-        <span className="lbl">同时出现</span>
-        <div className="row">
-          <div className="seg">{([["stack", "分开显示"], ["merge", "合成一屏"]] as const).map(([v, t]) =>
-            <button key={v} className={(p.simultaneous ?? "stack") === v ? "on" : ""} onClick={() => updP({ simultaneous: v })}>{t}</button>)}</div>
-          <span className="hint">{(p.simultaneous ?? "stack") === "stack" ? "几条几乎同时开始时，每条单独一块、上下错开" : "放在同一屏里，每条的译文和原文仍挨在一起"}</span>
-        </div>
-        <span className="lbl">说明文字</span>
-        <div className="row wrap">
-          <div className="seg">{([["near", "贴原文旁"], ["top", "顶部"], ["off", "不显示"]] as const).map(([v, t]) =>
-            <button key={v} className={p.info_mode === v ? "on" : ""} onClick={() => updP({ info_mode: v })}>{t}</button>)}</div>
-          {p.format === "ass" && p.info_mode !== "off" && (<>
-            <span className="dim">样式</span>
-            <select className="inp" style={{ minWidth: 120 }} value={p.info_style || "info"} onChange={(e) => updP({ info_style: e.target.value })}>
-              {!r.styles[p.info_style || "info"] && <option value={p.info_style || "info"}>{p.info_style || "info"}（没有这个样式）</option>}
-              {styleNames.map((n) => <option key={n} value={n}>{n}</option>)}
-            </select>
-            <span className="link" onClick={() => setSel(`s:${r.styles[p.info_style || "info"] ? p.info_style || "info" : r.fallback_style}`)}>编辑 →</span>
-          </>)}
-          {p.format === "ass" && p.info_mode === "near" && (
-            <label className="row" title="原文是竖排的人名条、说明：译文（中文、日文）也竖排，贴在竖条外侧，不容易压到人">
-              <input type="checkbox" checked={p.info_vertical ?? true} onChange={(e) => updP({ info_vertical: e.target.checked })} />竖排的也竖排
-            </label>
+        <span className="lbl">画面位置</span>
+        <div className="col" style={{ gap: 6 }}>
+          <div className="seg">
+            {(["bottom", "near", "dock"] as const).map((pl) => (
+              <button key={pl} className={ly.placement === pl ? "on" : ""} onClick={() => upd({ placement: pl })}>{PLACEMENT_LBL[pl]}</button>
+            ))}
+          </div>
+          {ly.placement === "dock" && (
+            <div className="aligngrid" style={{ maxWidth: 260 }}>
+              {ALIGN_PRESETS.map(([an, short, tip]) => (
+                <button key={an} className={`btn sm${(ly.align ?? 2) === an ? " pri" : ""}`} title={tip} onClick={() => upd({ align: an })}>{short}</button>
+              ))}
+            </div>
           )}
+          <span className="hint">
+            {ly.placement === "bottom" ? "常规底部：自动避开画面硬字幕，后一句开始时前一句自动结束"
+              : ly.placement === "near" ? "贴原文旁：优先贴在对应画面字旁边（没有画面框时退回顶部正中）"
+              : "固定停靠在画面九宫格位置，同停靠点重叠时自动顺延叠放，不截断底部台词"}
+          </span>
         </div>
-        <span /><span className="hint">说明文字 = 人名条、地名、标题这些画面上的说明。</span>
+        <span className="lbl">对齐方式</span>
+        <div className="seg">
+          {textAlignOpts.map(([v, lbl]) => (
+            <button key={v} className={(ly.text_align ?? "auto") === v ? "on" : ""} onClick={() => upd({ text_align: v })}>{lbl}</button>
+          ))}
+        </div>
+        <span className="lbl">排布方向</span>
+        <div className="seg">
+          {([["auto", "自动（竖排字旁竖排）"], ["horizontal", "横排"], ["vertical", "竖排"]] as const).map(([v, lbl]) => (
+            <button key={v} className={(ly.vertical ?? "auto") === v ? "on" : ""} onClick={() => upd({ vertical: v })}>{lbl}</button>
+          ))}
+        </div>
       </div>
     </div>
+
+    <div className="card">
+      <h3>用在 {used.length} 处 <span className="dim" style={{ fontWeight: 400 }}>改这里，这些字幕文件一起变</span></h3>
+      <div className="usedby">
+        {used.map((u, k) => <div key={k}>{u.label}<span className="sp" /><span className="link" onClick={() => setSel(u.sel)}>去看 →</span></div>)}
+        {fb && <div className="muted">兜底：字幕文件或单条字幕指定的版式不存在时用它</div>}
+        {!used.length && !fb && <div className="dim">没有字幕文件在用（仍可在审校页手动指定给单条字幕）。</div>}
+      </div>
+    </div>
+
+    {del && <DeleteLayout r={r} name={name} fac={facKey} onClose={() => setDel(false)} onDelete={(rep) => {
+      update((x) => deleteLayout(x, name, rep));
+      setDel(false);
+      setSel(`l:${rep ?? r.fallback_layout}`);
+    }} />}
   </>);
+}
+
+function renameLayout(x: R, from: string, to: string): R {
+  const layouts = Object.fromEntries(Object.entries(x.layouts).map(([k, v]) => (k === from ? [to, { ...v, base: v.base || (from in FACTORY_LAYOUT_LBL ? from : v.base) }] : [k, v])));
+  return { ...x, layouts, fallback_layout: x.fallback_layout === from ? to : x.fallback_layout, profiles: replaceLayoutRefs(x.profiles, from, to) };
+}
+
+function deleteLayout(x: R, name: string, rep: string | null): R {
+  const layouts = { ...x.layouts };
+  delete layouts[name];
+  return { ...x, layouts, profiles: rep ? replaceLayoutRefs(x.profiles, name, rep) : x.profiles };
+}
+
+function replaceLayoutRefs(profiles: Profile[], from: string, to: string): Profile[] {
+  return profiles.map((p) => ({
+    ...p,
+    default_layout: p.default_layout === from ? to : p.default_layout,
+    type_layouts: Object.fromEntries(Object.entries(p.type_layouts ?? {}).map(([t, v]) => [t, v === from ? to : v])),
+  }));
+}
+
+function DeleteLayout({ r, name, fac, onClose, onDelete }: { r: R; name: string; fac: string; onClose: () => void; onDelete: (rep: string | null) => void }) {
+  const used = layoutUsedBy(r, name);
+  const others = Object.keys(r.layouts).filter((k) => k !== name);
+  const [rep, setRep] = useState(others.includes(r.fallback_layout) ? r.fallback_layout : others[0]);
+  return <Modal onClose={onClose}>
+    <h3>删除版式「{name}」</h3>
+    {used.length ? (<>
+      <div className="hint" style={{ marginBottom: 8 }}>还有 {used.length} 处在用：</div>
+      <div className="usedby" style={{ marginBottom: 10 }}>{used.map((u, k) => <div key={k}>{u.label}</div>)}</div>
+      <div className="kv"><span className="lbl">改用</span>
+        <select className="inp" value={rep} onChange={(e) => setRep(e.target.value)}>{others.map((k) => <option key={k} value={k}>{k}</option>)}</select></div>
+    </>) : <div className="hint">没有字幕文件在用，可以直接删。</div>}
+    <div className="hint" style={{ marginTop: 8 }}>{fac ? `删了以后要用，可以“＋ 新版式 › 从出厂版式添加”把「${fac}」加回来。` : "这是自己新建的版式，删了就没有了。"}</div>
+    <div className="row" style={{ marginTop: 12, justifyContent: "flex-end" }}>
+      <button className="btn" onClick={onClose}>取消</button>
+      <button className="btn pri" onClick={() => onDelete(used.length ? rep : null)}>{used.length ? "替换并删除" : "删除"}</button>
+    </div>
+  </Modal>;
 }
 
 function AnnotateBox({ layer, pack, baseColor, onChange }: { layer: Layer; pack?: LangInfo; baseColor: string; onChange: (a: Partial<Annotate>) => void }) {
@@ -516,7 +828,6 @@ function BroadcastEditor({ r, update, doc, bc, subsRead }: { r: R; update: Upd; 
   const s = useStore();
   const na = doc.kind === "episode" && !bc;
   const stem = (s.summary?.name ?? "视频名").replace(/\.[^.]+$/, "");
-  // 4K 视频带的却是 2K 字幕：多半是录制时转出来的（片源的问题，只提醒，不找补）
   const converted = doc.kind === "episode" && s.summary?.broadcast?.source === "arib" && (s.summary?.meta?.video?.height ?? 0) > 1080;
   return (
     <div className="card">
@@ -590,7 +901,7 @@ function VideoEditor({ r, update, doc, mode, bc }: { r: R; update: Upd; doc: Con
             <tr key={x.id}>
               <td>{mode === "mux" ? <input type="checkbox" checked={muxed.includes(x.id)} onChange={(e) => setMux(x.id, e.target.checked)} />
                 : <input type="radio" name="burn" checked={burnId === x.id} onChange={() => setV({ burn: x.id })} />}</td>
-              <td>{x.label} <span className="dim">· {x.fmt}</span>{mode === "burn" && x.fmt === "SRT" && <span className="hint">（用它第一个图层的样式）</span>}</td>
+              <td>{x.label} <span className="dim">· {x.fmt}</span>{mode === "burn" && x.fmt === "SRT" && <span className="hint">（用默认版式第一个图层的样式）</span>}</td>
               {mode === "mux" && <td><input type="radio" name="vdefault" disabled={!muxed.includes(x.id)} checked={defId === x.id} onChange={() => setV({ default: x.id })} /></td>}
             </tr>
           ))}
@@ -657,7 +968,7 @@ function StyleEditor({ r, update, setSel, doc, name }: { r: R; update: Upd; setS
   const [nm, setNm] = useState(name);
   const [del, setDel] = useState(false);
   useEffect(() => setNm(name), [name]);
-  const used = usedBy(r, name);
+  const used = styleUsedBy(r, name);
   const fb = name === r.fallback_style;
   const facKey = st.base && doc.factory[st.base] ? st.base : doc.factory[name] ? name : "";
   const fac = facKey ? doc.factory[facKey] : null;
@@ -687,10 +998,10 @@ function StyleEditor({ r, update, setSel, doc, name }: { r: R; update: Upd; setS
         <span className="lbl">名字</span>
         <div className="col" style={{ gap: 3 }}>
           <input className="inp" style={{ maxWidth: 220 }} value={nm} onChange={(e) => setNm(e.target.value)} onBlur={rename} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
-          <span className="hint">就是 ASS 里的样式名，可以用中文（不能有逗号）。改名时，用它的图层、说明文字一起改。</span>
+          <span className="hint">就是 ASS 里的样式名，可以用中文（不能有逗号）。改名时，用它的版式图层一起改。</span>
         </div>
         <span className="lbl">来自</span>
-        <span className="muted">{fac ? `出厂样式「${facKey}」${FACTORY_LBL[facKey] ? `（${FACTORY_LBL[facKey]}）` : ""}` : "自己新建"}</span>
+        <span className="muted">{fac ? `出厂样式「${facKey}」${FACTORY_STYLE_LBL[facKey] ? `（${FACTORY_STYLE_LBL[facKey]}）` : ""}` : "自己新建"}</span>
         <span className="lbl">字体</span>
         <input className="inp" list="out-fonts" value={st.font} onChange={(e) => upd({ font: e.target.value })} />
         <span className="lbl">字号</span>
@@ -725,10 +1036,10 @@ function StyleEditor({ r, update, setSel, doc, name }: { r: R; update: Upd; setS
       </div>
     </div>
     <div className="card">
-      <h3>用在 {used.length} 处 <span className="dim" style={{ fontWeight: 400 }}>改这里，这些地方一起变</span></h3>
+      <h3>用在 {used.length} 处 <span className="dim" style={{ fontWeight: 400 }}>改这里，这些版式一起变</span></h3>
       <div className="usedby">
         {used.map((u, k) => <div key={k}>{u.label}<span className="sp" /><span className="link" onClick={() => setSel(u.sel)}>去看 →</span></div>)}
-        {fb && <div className="muted">兜底：图层、说明文字用的样式不存在时用它</div>}
+        {fb && <div className="muted">兜底：图层用的样式不存在时用它</div>}
         {!used.length && !fb && <div className="dim">没有地方在用。可以删掉，以后要用再从出厂样式加回来。</div>}
       </div>
     </div>
@@ -742,23 +1053,22 @@ function StyleEditor({ r, update, setSel, doc, name }: { r: R; update: Upd; setS
 }
 
 function renameStyle(x: R, from: string, to: string): R {
-  const styles = Object.fromEntries(Object.entries(x.styles).map(([k, v]) => (k === from ? [to, { ...v, base: v.base || (from in FACTORY_LBL ? from : v.base) }] : [k, v])));
-  return { ...x, styles, fallback_style: x.fallback_style === from ? to : x.fallback_style, profiles: replaceStyleRefs(x.profiles, from, to) };
+  const styles = Object.fromEntries(Object.entries(x.styles).map(([k, v]) => (k === from ? [to, { ...v, base: v.base || (from in FACTORY_STYLE_LBL ? from : v.base) }] : [k, v])));
+  return { ...x, styles, fallback_style: x.fallback_style === from ? to : x.fallback_style, layouts: replaceStyleRefs(x.layouts, from, to) };
 }
 
 function deleteStyle(x: R, name: string, rep: string | null): R {
   const styles = { ...x.styles };
   delete styles[name];
-  return { ...x, styles, profiles: rep ? replaceStyleRefs(x.profiles, name, rep) : x.profiles };
+  return { ...x, styles, layouts: rep ? replaceStyleRefs(x.layouts, name, rep) : x.layouts };
 }
 
-function replaceStyleRefs(profiles: Profile[], from: string, to: string): Profile[] {
-  return profiles.map((p) => ({ ...p, info_style: (p.info_style || "info") === from ? to : p.info_style,
-    layers: p.layers.map((l) => (l.style === from ? { ...l, style: to } : l)) }));
+function replaceStyleRefs(layouts: Record<string, Layout>, from: string, to: string): Record<string, Layout> {
+  return Object.fromEntries(Object.entries(layouts).map(([k, ly]) => [k, { ...ly, layers: ly.layers.map((l) => (l.style === from ? { ...l, style: to } : l)) }]));
 }
 
 function DeleteStyle({ r, name, fac, onClose, onDelete }: { r: R; name: string; fac: string; onClose: () => void; onDelete: (rep: string | null) => void }) {
-  const used = usedBy(r, name);
+  const used = styleUsedBy(r, name);
   const others = Object.keys(r.styles).filter((k) => k !== name);
   const [rep, setRep] = useState(others.includes(r.fallback_style) ? r.fallback_style : others[0]);
   return <Modal onClose={onClose}>
@@ -806,7 +1116,7 @@ function OutPreview({ profile, exportable, hl, hlLabel }: { profile?: string; ex
   useEffect(() => {
     if (jumped.current || firstT === undefined) return;
     jumped.current = true;
-    if (s.pid && lastPos(s.pid) > 0.5) return;   // 播过的：播放器自己跳回上次的地方
+    if (s.pid && lastPos(s.pid) > 0.5) return;
     const t = setTimeout(() => player.current?.seek(firstT + 0.5), 400);
     return () => clearTimeout(t);
   }, [firstT]);

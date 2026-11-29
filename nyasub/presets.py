@@ -8,17 +8,14 @@ import re
 
 from . import env
 
-_BILINGUAL = {"name": "bilingual", "filename": "{stem}.{tr}.{ext}", "layers": [
-    {"role": "translation", "style": "main"},
-    {"role": "original", "show": "auto", "style": "sub"},
-]}
-_SRT = {"name": "translation", "format": "srt", "filename": "{stem}.{tr}.{ext}", "info_mode": "top",
-        "layers": [{"role": "translation", "style": "main"}]}
-_LEARN = {"name": "learn", "filename": "{stem}.learn.{ext}", "layers": [
-    {"role": "original", "style": "orig_main", "annotate": {"kind": "furigana", "scope": "all"}},
-    {"role": "transliteration", "of": "original", "style": "translit"},
-    {"role": "translation", "style": "sub"},
-]}
+_INFO_NEAR = {"info": "info", "name": "info", "title": "info"}
+_INFO_TOP = {"info": "info_top", "name": "info_top", "title": "info_top"}
+_BILINGUAL = {"name": "bilingual", "filename": "{stem}.{tr}.{ext}", "default_layout": "bilingual",
+              "type_layouts": dict(_INFO_NEAR), "follow_cue_layout": True}
+_SRT = {"name": "translation", "format": "srt", "filename": "{stem}.{tr}.{ext}", "default_layout": "translation",
+        "type_layouts": dict(_INFO_TOP), "follow_cue_layout": False}
+_LEARN = {"name": "learn", "filename": "{stem}.learn.{ext}", "default_layout": "learn",
+          "type_layouts": dict(_INFO_NEAR), "follow_cue_layout": True}
 
 PRESETS = {
     "documentary": {
@@ -29,12 +26,12 @@ PRESETS = {
     "anime": {
         "name": "动画", "desc": "台词以字幕和语音为主；画面字少扫一些，说明文字放顶部",
         "config": {"ocr": {"enabled": True, "fps": 2.0}, "asr": {"enabled": True, "separate": "on", "model": "large-v3-turbo"},
-                   "render": {"profiles": [dict(_BILINGUAL, info_mode="top"), _SRT]}},
+                   "render": {"profiles": [dict(_BILINGUAL, type_layouts=dict(_INFO_TOP)), _SRT]}},
     },
     "variety": {
         "name": "综艺", "desc": "花字多、切换快：画面字扫得更密，说明文字放顶部",
         "config": {"ocr": {"enabled": True, "fps": 4.0}, "asr": {"enabled": True, "vad_threshold": 0.3},
-                   "render": {"profiles": [dict(_BILINGUAL, info_mode="top"), _SRT]}},
+                   "render": {"profiles": [dict(_BILINGUAL, type_layouts=dict(_INFO_TOP)), _SRT]}},
     },
     "lecture": {
         "name": "讲座 / 播客", "desc": "只用语音（和自带字幕），不扫画面字；输出纯译文",

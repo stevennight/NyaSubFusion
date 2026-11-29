@@ -145,11 +145,12 @@ def test_arib_ttml_svg_gaiji_mapping_and_ttf(tmp_path):
 
 def test_export_strips_unmapped_pua(tmp_path):
     """未映射的私有区外字在导出 ASS / SRT 时自动清理，不留豆腐块，纯外字空条目不写出。"""
-    from nyasub.core.config import Config, LayerCfg, ProfileCfg
+    from nyasub.core.config import Config, LayerCfg, LayoutCfg, ProfileCfg
     from nyasub.render import ass, layout, srt
 
     cfg = Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="original")])
+    cfg.render.layouts["orig_only"] = LayoutCfg(layers=[LayerCfg(role="original")])
+    prof = ProfileCfg(name="t", default_layout="orig_only")
     cues = [
         {"id": "q1", "start": 1.0, "end": 3.0, "type": "dialogue", "onscreen": False,
          "orig": {"lang": "ja", "text": "〽歌\ue099テスト"}, "tr": {}, "sources": ["c1"]},

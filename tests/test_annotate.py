@@ -7,7 +7,7 @@ import pytest
 
 from nyasub import cli, lang
 from nyasub.core import config
-from nyasub.core.config import AnnotateCfg, LayerCfg, ProfileCfg
+from nyasub.core.config import AnnotateCfg, LayerCfg, LayoutCfg, ProfileCfg
 from nyasub.lang import ruby
 from nyasub.render import ass, layout, srt
 
@@ -119,12 +119,14 @@ def _tokens(cues):
 
 def test_layout_furigana_first_scope_and_translit():
     cues = [_cue("q1", "漁師が来た", "渔夫来了"), _cue("q2", "漁師が帰った", "渔夫回去了", 5, 9)]
-    prof = ProfileCfg(name="t", layers=[
+    cfg = config.Config()
+    cfg.render.layouts["t"] = LayoutCfg(layers=[
         LayerCfg(role="original", annotate=AnnotateCfg(kind="furigana", scope="first")),
         LayerCfg(role="transliteration", style="translit"),
         LayerCfg(role="translation", annotate=AnnotateCfg(kind="pinyin", tone="number")),
     ])
-    items = layout.build(cues, prof, config.Config(), "ja", _tokens(cues))
+    prof = ProfileCfg(name="t", default_layout="t")
+    items = layout.build(cues, prof, cfg, "ja", _tokens(cues))
     orig1, tl1, tr1 = (lines for _, _, lines in items[0]["layers"])
     assert orig1[0][0] == ("漁師", "りょうし")
     assert layout.plain(tl1[0]) == "ryoushi ga kita"
@@ -136,9 +138,10 @@ def test_layout_furigana_first_scope_and_translit():
 
 def test_srt_paren_and_ass_positioning(tmp_path):
     cues = [_cue("q1", "漁師が港へ向かう", "渔夫去港口")]
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="original", style="orig_main",
-                                                 annotate=AnnotateCfg(kind="furigana", scope="difficult"))])
     cfg = config.Config()
+    cfg.render.layouts["t"] = LayoutCfg(layers=[LayerCfg(role="original", style="orig_main",
+                                                         annotate=AnnotateCfg(kind="furigana", scope="difficult"))])
+    prof = ProfileCfg(name="t", default_layout="t")
     items = layout.build(cues, prof, cfg, "ja", _tokens(cues))
     p = tmp_path / "a.srt"
     srt.write(p, items)
@@ -199,7 +202,7 @@ def test_tiny_overlap_is_trimmed():
     几乎同时开始的（两个人同时说）照旧同时显示。"""
     cues = [_cue("q1", "彼らは？", "他们是？", 0, 3.013), _cue("q2", "吉原商店街の有志", "吉原商店街的乐手", 3.0, 8),
             _cue("q3", "はい", "是", 8.2, 10), _cue("q4", "うん", "嗯", 8.3, 10)]
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     items = layout.build(cues, prof, config.Config(), "ja", _tokens(cues))
     by = {it["cue"]: it for it in items}
     assert by["q1"]["end"] == 3.0

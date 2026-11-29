@@ -35,8 +35,9 @@ def test_own_style_set_can_delete_and_fill_from_factory(tmp_path, isolated_home)
 
 def test_place_uses_fallback_for_missing_style():
     cfg = config.Config.model_validate({"version": 2, "render": {"fallback_style": "sub", "styles": {"sub": {}}}})
-    prof = config.ProfileCfg(name="x", layers=[config.LayerCfg(role="translation", style="没有这个")])
-    item = {"start": 0, "end": 1, "kind": "main", "layers": [(prof.layers[0], "zh-Hans", [[("你好", None)]])]}
+    ly = config.LayerCfg(role="translation", style="没有这个")
+    prof = config.ProfileCfg(name="x", default_layout="translation")
+    item = {"start": 0, "end": 1, "kind": "main", "layers": [(ly, "zh-Hans", [[("你好", None)]])]}
     _, _, used, _ = ass.place([item], prof, cfg.render.styles, 16 / 9, [], fallback="sub")
     assert used["没有这个"].size == 38
 

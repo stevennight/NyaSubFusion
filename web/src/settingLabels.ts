@@ -23,7 +23,7 @@ const LBL: Record<string, string> = {
   "llm.frames": "翻译 › 参考画面", "llm.listen_audio": "翻译 › 参考语音", "llm.song_align": "翻译 › 歌曲识别与对齐",
   "llm.listen": "翻译 › 听音接口", "llm.listen_model": "翻译 › 听音模型", "llm.listen_effort": "翻译 › 听音思考程度",
   "llm.grouped": "翻译 › 分组按顺序翻", "llm.reasoning_effort": "翻译 › 思考程度",
-  "render.profiles": "输出 › 字幕文件（整份）", "render.strip_marks": "输出 › 文字清理", "render.fallback_style": "输出 › 兜底样式",
+  "render.profiles": "输出 › 字幕文件（整份）", "render.strip_marks": "输出 › 文字清理", "render.fallback_style": "输出 › 兜底样式", "render.fallback_layout": "输出 › 兜底版式",
   "render.broadcast": "输出 › 广播字幕原样", "render.broadcast_font": "输出 › 广播字幕原样的字体",
   "render.video.mode": "输出 › 运行完自动生成视频", "render.video.profiles": "封装 MKV › 放进哪些字幕", "render.video.default": "封装 MKV › 默认轨",
   "render.video.fonts": "封装 MKV › 字体", "render.video.keep_subs": "封装 MKV › 保留原有字幕轨", "render.video.broadcast": "封装 MKV › 放进广播字幕原样",
@@ -36,12 +36,16 @@ const STYLE_FIELD: Record<string, string> = {
   font: "字体", size: "字号", color: "文字颜色", outline_color: "描边颜色", outline: "描边", shadow: "阴影", bold: "粗体", italic: "斜体",
   spacing: "字间距", box: "底色框", box_color: "底色框颜色", box_opacity: "底色框不透明度", base: "来自",
 };
+const LAYOUT_FIELD: Record<string, string> = {
+  layers: "图层", placement: "画面位置", align: "停靠点", text_align: "对齐方式", vertical: "排布方向", base: "来自",
+};
 const SECTION: Record<string, string> = { subs: "读取字幕", asr: "语音识别", ocr: "画面字识别", fusion: "合并来源", llm: "翻译", render: "输出", project: "语言" };
 
 export function settingLabel(keys: string[]): string {
   const path = keys.join(".");
   if (LBL[path]) return LBL[path];
   if (keys[0] === "render" && keys[1] === "styles" && keys[2]) return `样式「${keys[2]}」${keys[3] ? ` › ${STYLE_FIELD[keys[3]] ?? keys[3]}` : ""}`;
+  if (keys[0] === "render" && keys[1] === "layouts" && keys[2]) return `版式「${keys[2]}」${keys[3] ? ` › ${LAYOUT_FIELD[keys[3]] ?? keys[3]}` : ""}`;
   return `${SECTION[keys[0]] ?? keys[0]} › ${keys.slice(1).join(".")}`;
 }
 

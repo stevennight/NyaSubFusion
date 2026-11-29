@@ -1107,7 +1107,8 @@ class Run:
     # ---------- 输出 ----------
     def _profile_names(self, profile):
         targets = [lang.canonical(t) for t in self.cfg.project.targets]
-        tr = next((lang.canonical(ly.lang or targets[0]) for ly in profile.layers if ly.role == "translation"),
+        dlay = self.cfg.render.layout(profile.default_layout)
+        tr = next((lang.canonical(ly.lang or targets[0]) for ly in dlay.layers if ly.role == "translation"),
                   self.src or "orig")
         return profile.filename.format(stem=self.proj.stem, tr=tr, src=self.src or "orig", ext=profile.format,
                                        name=profile.name)
@@ -1488,7 +1489,7 @@ class Run:
         for prof in self.cfg.render.profiles:
             if (only is None and not prof.enabled) or (only is not None and prof.name not in only):
                 continue
-            missing = {lang.canonical(ly.lang) for ly in prof.layers
+            missing = {lang.canonical(ly.lang) for lcfg in self.cfg.render.used_layouts(prof) for ly in lcfg.layers
                        if ly.role == "translation" and ly.lang and ly.show != "off"} - targets
             if missing:
                 log(f"提示：方案「{prof.name}」用到了 {', '.join(sorted(missing))}，但 [project] targets 里没有，这些图层会是空的")
@@ -1633,7 +1634,8 @@ class Run:
     def _track(self, prof, name):
         targets = [lang.canonical(t) for t in self.cfg.project.targets] or [self.src]
         codes = []
-        for ly in prof.layers:
+        dlay = self.cfg.render.layout(prof.default_layout)
+        for ly in dlay.layers:
             if ly.show == "off" or ly.role == "transliteration":
                 continue
             c = lang.canonical(ly.lang or targets[0]) if ly.role == "translation" else self.src
@@ -1686,7 +1688,8 @@ class Run:
         from ..render import ass
 
         prof = next((p for p in self.cfg.render.profiles if p.name == track["profile"]), None)
-        ly = next((l for l in (prof.layers if prof else []) if l.show != "off"), None)
+        dlay = self.cfg.render.layout(prof.default_layout) if prof else None
+        ly = next((l for l in (dlay.layers if dlay else []) if l.show != "off"), None)
         style = self.cfg.render.style(ly.style if ly else self.cfg.render.fallback_style)
         aspect = ((self.results.get("probe") or {}).get("video") or {}).get("aspect") or 16 / 9
         return ass.from_srt(track["path"], self.proj.media("burn_srt.ass"), style, aspect)

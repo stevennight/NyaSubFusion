@@ -39,8 +39,9 @@ export function TemplateDialog({ doc, onClose, onRestoredLastRun }: { doc: Confi
           <table className="tb"><thead><tr><th>设置项</th><th>这一集</th><th>模板</th><th /></tr></thead><tbody>
             {changes.map((c) => (
               <tr key={c.path}>
-                <td>{settingLabel(c.keys)}{c.path === "render.profiles" && <div className="hint">字幕文件整份比较：图层、样式、排版有一处不同就算不同，在「输出」里看</div>}
-                  {c.keys[1] === "styles" && c.keys.length === 3 && <div className="hint">{c.before == null ? "这一集没有这个样式" : c.after == null ? "模板里没有这个样式" : ""}</div>}</td>
+                <td>{settingLabel(c.keys)}{c.path === "render.profiles" && <div className="hint">字幕文件整份比较：版式映射、排版有一处不同就算不同，在「输出」里看</div>}
+                  {c.keys[1] === "styles" && c.keys.length === 3 && <div className="hint">{c.before == null ? "这一集没有这个样式" : c.after == null ? "模板里没有这个样式" : ""}</div>}
+                  {c.keys[1] === "layouts" && c.keys.length === 3 && <div className="hint">{c.before == null ? "这一集没有这个版式" : c.after == null ? "模板里没有这个版式" : ""}</div>}</td>
                 <td title={JSON.stringify(c.before)}><b style={{ fontWeight: 500 }}>{showVal(c.before)}</b></td><td className="muted" title={JSON.stringify(c.after)}>{showVal(c.after)}</td>
                 <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                   <button className="btn sm" disabled={busy || unsaved} onClick={() => go([c.keys], "episode")}>↺ 恢复成模板</button>{" "}

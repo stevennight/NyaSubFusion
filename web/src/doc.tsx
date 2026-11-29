@@ -1,6 +1,6 @@
 // 正在编辑的那一份设置：这一集 / 作品默认设置 / 预设。处理页、输出页只认这一份，自动保存。
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import type { Cfg, Change, Style, TemplateInfo } from "./types";
+import type { Cfg, Change, Layout, Style, TemplateInfo } from "./types";
 
 export interface ConfigDoc {
   kind: "episode" | "series" | "preset";
@@ -8,6 +8,7 @@ export interface ConfigDoc {
   raw: Cfg;                            // 这一份存的设置
   effective: Cfg;                      // 合并后实际用的
   factory: Record<string, Style>;      // 出厂样式（只读）
+  factoryLayouts: Record<string, Layout>;  // 出厂版式（只读）
   save: (raw: Cfg) => Promise<void>;
   onError: (msg: string) => void;
   // 只有一集有：它的模板（作品默认设置 / 建它时选的预设），和模板不一样的项，恢复成模板 / 存到模板

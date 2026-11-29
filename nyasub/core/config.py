@@ -211,15 +211,29 @@ class LayerCfg(_M):
     tone: Literal["mark", "number", "none"] = "mark"  # transliteration 为拼音时的声调写法
 
 
+class LayoutCfg(_M):
+    """字幕版式：决定图层顺序/显隐/样式/注音、画面位置、文字对齐与横竖排方向。"""
+    layers: list[LayerCfg] = Field(default_factory=lambda: [LayerCfg(role="translation", style="main")])
+    placement: Literal["bottom", "near", "dock"] = "bottom"   # bottom 常规底部 / near 贴画面原文旁 / dock 九宫格停靠
+    align: int = Field(2, ge=1, le=9)                         # placement = dock 时的九宫格停靠点（1-9）
+    text_align: Literal["auto", "start", "center", "end"] = "auto"
+    vertical: Literal["auto", "horizontal", "vertical"] = "auto"  # auto：贴竖排画面字时自动竖排，其余横排
+    base: str = ""                                            # 从哪个出厂版式来的（恢复出厂用）；空 = 同名的出厂版式
+
+
+DEFAULT_TYPE_LAYOUTS = {"info": "info", "name": "info", "title": "info"}
+TOP_TYPE_LAYOUTS = {"info": "info_top", "name": "info_top", "title": "info_top"}
+
+
 class ProfileCfg(_M):
     name: str
     enabled: bool = True
     format: Literal["ass", "srt"] = "ass"
     filename: str = "{stem}.{tr}.{ext}"      # 可用 {stem} {tr}（第一个译文层语言）{src} {ext} {name}
-    layers: list[LayerCfg]
-    info_mode: Literal["near", "top", "off"] = "near"  # 说明 / 人名条：贴原文旁 / 顶部 / 不显示
-    info_style: str = "info"
-    info_vertical: bool = True               # 原文是竖排的说明（人名条）：译文是中文 / 日文时也竖排
+    default_layout: str = "bilingual"        # 默认版式（render.layouts 里的名字）
+    # 按字幕语义类型覆盖版式（dialogue / monologue / narration / info / name / title / song / sfx）；值为 "off" 表示该文件不输出此类字幕
+    type_layouts: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_TYPE_LAYOUTS))
+    follow_cue_layout: bool = True           # 是否响应单条/单段字幕手动指定的版式（双语 ASS 默认开，纯译文 SRT 默认关）
     avoid_hardsub: bool = True
     max_lines: int = 2
     min_duration: float = 1.0
@@ -236,14 +250,32 @@ DEFAULT_STYLES = {
     "translit": StyleCfg(font="Segoe UI", size=30, color="#A8D8FF", outline=2),
 }
 
-DEFAULT_PROFILES = [
-    ProfileCfg(name="bilingual", filename="{stem}.{tr}.{ext}", layers=[
+DEFAULT_LAYOUTS = {
+    "bilingual": LayoutCfg(layers=[
         LayerCfg(role="translation", style="main"),
         LayerCfg(role="original", show="auto", style="sub"),
     ]),
-    ProfileCfg(name="translation", format="srt", filename="{stem}.{tr}.{ext}", info_mode="top", layers=[
+    "translation": LayoutCfg(layers=[
         LayerCfg(role="translation", style="main"),
     ]),
+    "info": LayoutCfg(layers=[
+        LayerCfg(role="translation", style="info"),
+    ], placement="near", vertical="auto"),
+    "info_top": LayoutCfg(layers=[
+        LayerCfg(role="translation", style="info"),
+    ], placement="dock", align=8, vertical="horizontal"),
+    "learn": LayoutCfg(layers=[
+        LayerCfg(role="original", style="orig_main", annotate=AnnotateCfg(kind="furigana", scope="all")),
+        LayerCfg(role="transliteration", of="original", style="translit"),
+        LayerCfg(role="translation", style="sub"),
+    ]),
+}
+
+DEFAULT_PROFILES = [
+    ProfileCfg(name="bilingual", filename="{stem}.{tr}.{ext}", default_layout="bilingual",
+               type_layouts=dict(DEFAULT_TYPE_LAYOUTS), follow_cue_layout=True),
+    ProfileCfg(name="translation", format="srt", filename="{stem}.{tr}.{ext}", default_layout="translation",
+               type_layouts=dict(TOP_TYPE_LAYOUTS), follow_cue_layout=False),
 ]
 
 
@@ -281,9 +313,25 @@ def fill_style(name: str, st: dict) -> dict:
     return {**(fac.model_dump() if fac else {}), **st}
 
 
+def factory_layout(name: str, base: str = "") -> LayoutCfg | None:
+    """出厂版式：先看 base，再看同名的。"""
+    return DEFAULT_LAYOUTS.get(base) or DEFAULT_LAYOUTS.get(name)
+
+
+def fill_layout(name: str, ly: dict) -> dict:
+    """一个版式缺的字段按它的出厂版式补齐（不是出厂来的就用默认值）。"""
+    ly = ly.model_dump() if isinstance(ly, LayoutCfg) else dict(ly or {})
+    if ly.get("base") == name:
+        ly["base"] = ""
+    fac = factory_layout(name, ly.get("base", ""))
+    return {**(fac.model_dump() if fac else {}), **ly}
+
+
 class RenderCfg(_M):
     styles: dict[str, StyleCfg] = Field(default_factory=lambda: copy.deepcopy(DEFAULT_STYLES))
-    fallback_style: str = "main"             # 兜底样式：图层 / 说明文字用的样式不存在时用它
+    fallback_style: str = "main"             # 兜底样式：图层用的样式不存在时用它
+    layouts: dict[str, LayoutCfg] = Field(default_factory=lambda: copy.deepcopy(DEFAULT_LAYOUTS))
+    fallback_layout: str = "bilingual"       # 兜底版式：字幕文件或字幕指定的版式不存在时用它
 
     @field_validator("styles", mode="before")
     @classmethod
@@ -296,9 +344,35 @@ class RenderCfg(_M):
                 raise ValueError(f"样式名「{name}」不能是空的，也不能有逗号（ASS 用逗号分隔）")
         return {name: fill_style(name, st) for name, st in v.items()}
 
+    @field_validator("layouts", mode="before")
+    @classmethod
+    def _fill_layouts(cls, v):
+        if not v:
+            return {k: ly.model_dump() for k, ly in DEFAULT_LAYOUTS.items()}
+        for name in v:
+            if "," in name or not name.strip() or name.strip() == "off":
+                raise ValueError(f"版式名「{name}」不能是空的、不能有逗号，也不能叫 off")
+        return {name: fill_layout(name, ly) for name, ly in v.items()}
+
     def style(self, name: str) -> StyleCfg:
         """按名字取样式；没有就用兜底样式，兜底也没有就用第一个。"""
         return self.styles.get(name) or self.styles.get(self.fallback_style) or next(iter(self.styles.values()))
+
+    def layout(self, name: str) -> LayoutCfg:
+        """按名字取版式；没有就用兜底版式，兜底也没有就用第一个。"""
+        return self.layouts.get(name) or self.layouts.get(self.fallback_layout) or next(iter(self.layouts.values()))
+
+    def used_layouts(self, prof: ProfileCfg) -> list[LayoutCfg]:
+        """一个字幕文件会用到的所有版式（默认版式 + 类型映射里非 off 的版式；开着 follow_cue_layout 时含全部版式）。"""
+        if prof.follow_cue_layout:
+            return list(self.layouts.values())
+        names = [prof.default_layout] + [v for v in prof.type_layouts.values() if v and v != "off"]
+        seen, out = set(), []
+        for n in names:
+            if n not in seen:
+                seen.add(n)
+                out.append(self.layout(n))
+        return out
 
     profiles: list[ProfileCfg] = Field(default_factory=lambda: copy.deepcopy(DEFAULT_PROFILES))
     video: VideoOutCfg = VideoOutCfg()
@@ -311,7 +385,7 @@ class RenderCfg(_M):
     lang_options: dict[str, dict] = Field(default_factory=dict)  # 按语言的排版选项，见各语言包
 
 
-VERSION = 3   # 配置格式：2 = 样式是整套的；3 = 不再从全局配置继承识别、输出参数（见文件开头）
+VERSION = 4   # 配置格式：2 = 样式是整套的；3 = 不再从全局配置继承处理参数；4 = 版式（render.layouts）独立成套
 
 # 用户全局配置里只留这些（跟这台电脑 / 这个人有关的），其余是每一集自己的处理参数
 MACHINE_KEYS = {
@@ -445,15 +519,98 @@ def owns_styles(d: dict) -> bool:
     return (d.get("version") or 1) >= 2 and isinstance((d.get("render") or {}).get("styles"), dict)
 
 
+def owns_layouts(d: dict) -> bool:
+    """这一层写的是一整套版式（格式 4 起）。"""
+    return (d.get("version") or 1) >= 4 and isinstance((d.get("render") or {}).get("layouts"), dict)
+
+
+_LEGACY_PROFILE_KEYS = ("layers", "info_mode", "info_style", "info_vertical")
+
+
+def _norm_layout(d: dict) -> dict:
+    """归一化一个版式字典（忽略 base），用于迁移时去重复用已有版式。"""
+    out = LayoutCfg.model_validate(d).model_dump()
+    out.pop("base", None)
+    return out
+
+
+def migrate_v3_render(render: dict) -> bool:
+    """把旧格式（version < 4）render.profiles 里的 layers / info_* 迁到 render.layouts + default_layout + type_layouts。
+    原地修改 render，返回是否发生了迁移。"""
+    if not isinstance(render, dict):
+        return False
+    profs = render.get("profiles")
+    if not isinstance(profs, list) or not any(isinstance(p, dict) and any(k in p for k in _LEGACY_PROFILE_KEYS) for p in profs):
+        return False
+    layouts = render.get("layouts")
+    if not isinstance(layouts, dict):
+        layouts = {k: v.model_dump() for k, v in DEFAULT_LAYOUTS.items()}
+    else:
+        layouts = copy.deepcopy(layouts)
+        for k, v in DEFAULT_LAYOUTS.items():
+            layouts.setdefault(k, v.model_dump())
+
+    def find_or_add(cand: dict, preferred: str) -> str:
+        want = _norm_layout(cand)
+        for k, v in layouts.items():
+            try:
+                if _norm_layout(v) == want:
+                    return k
+            except Exception:
+                continue
+        base = (preferred or "layout").replace(",", "_").strip() or "layout"
+        if base == "off":
+            base = "layout"
+        name, idx = base, 2
+        while name in layouts:
+            name = f"{base}_{idx}"
+            idx += 1
+        layouts[name] = LayoutCfg.model_validate(cand).model_dump()
+        return name
+
+    for p in profs:
+        if not isinstance(p, dict) or not any(k in p for k in _LEGACY_PROFILE_KEYS):
+            continue
+        layers = p.pop("layers", None)
+        info_mode = p.pop("info_mode", "near")
+        info_style = p.pop("info_style", "info")
+        info_vertical = p.pop("info_vertical", True)
+        if layers is not None and "default_layout" not in p:
+            p["default_layout"] = find_or_add({"layers": layers, "placement": "bottom"}, p.get("name") or "default")
+        if "type_layouts" not in p:
+            if info_mode == "off":
+                p["type_layouts"] = {"info": "off", "name": "off", "title": "off"}
+            else:
+                info_cand = {
+                    "layers": [{"role": "translation", "style": info_style or "info"}],
+                    "placement": "near" if info_mode == "near" else "dock",
+                    "align": 8 if info_mode == "top" else 2,
+                    "vertical": "auto" if (info_mode == "near" and info_vertical) else "horizontal",
+                }
+                iname = find_or_add(info_cand, "info" if info_mode == "near" else "info_top")
+                p["type_layouts"] = {"info": iname, "name": iname, "title": iname}
+        if "follow_cue_layout" not in p:
+            p["follow_cue_layout"] = p.get("format", "ass") != "srt"
+
+    render["layouts"] = layouts
+    return True
+
+
 def merge_layers(layer_dicts: list[dict]) -> dict:
-    """按层深度合并。整套样式的层把前面的样式整套换掉；没有哪一层是整套样式时，按名字合并到出厂样式上（旧行为）。"""
+    """按层深度合并。整套样式 / 版式的层把前面的整套换掉；旧格式 profiles 自动迁成版式引用。"""
     merged: dict = {}
     if not any(owns_styles(d) for d in layer_dicts):
-        merged = {"render": {"styles": {k: s.model_dump() for k, s in DEFAULT_STYLES.items()}}}
+        merged.setdefault("render", {})["styles"] = {k: s.model_dump() for k, s in DEFAULT_STYLES.items()}
+    if not any(owns_layouts(d) for d in layer_dicts):
+        merged.setdefault("render", {})["layouts"] = {k: ly.model_dump() for k, ly in DEFAULT_LAYOUTS.items()}
     for d in layer_dicts:
         if owns_styles(d):
             merged.setdefault("render", {})["styles"] = {}
+        if owns_layouts(d):
+            merged.setdefault("render", {})["layouts"] = {}
         deep_merge(merged, d)
+    if isinstance(merged.get("render"), dict):
+        migrate_v3_render(merged["render"])
     return merged
 
 
@@ -598,8 +755,10 @@ def load(config_path=None, project_file=None, overrides: dict | None = None, upg
 
 
 def with_own_styles(raw: dict, cfg: "Config") -> dict:
-    """配置里写上整套样式（用 cfg 合并出来的样式）和格式版本。"""
+    """配置里写上整套样式、整套版式（用 cfg 合并出来的）和最新格式版本。"""
     raw = copy.deepcopy(raw or {})
+    if isinstance(raw.get("render"), dict):
+        migrate_v3_render(raw["render"])
     if not owns_styles(raw):
         styles = {}
         for name, st in cfg.render.styles.items():
@@ -608,13 +767,24 @@ def with_own_styles(raw: dict, cfg: "Config") -> dict:
                 d.pop("base", None)
             styles[name] = d
         raw.setdefault("render", {})["styles"] = styles
+    if not owns_layouts(raw):
+        layouts = {}
+        for name, ly in cfg.render.layouts.items():
+            d = ly.model_dump()
+            if not d.get("base") and name in DEFAULT_LAYOUTS:
+                d.pop("base", None)
+            layouts[name] = d
+        raw.setdefault("render", {})["layouts"] = layouts
     raw["version"] = max(VERSION, raw.get("version") or 1)
     return raw
 
 
 def upgrade_file(path) -> bool:
     """旧格式的项目 / 作品配置升级（结果不变）：
-    version < 2：写上当时合并出来的整套样式；version < 3：以前从全局配置继承的处理参数补进来。原文件先备份到 backup/。"""
+    version < 2：写上当时合并出来的整套样式；
+    version < 3：以前从全局配置继承的处理参数补进来；
+    version < 4：把旧 profiles 里的 layers / info_* 无损迁到 render.layouts。
+    原文件先备份到 backup/。"""
     import tomli_w
 
     path = Path(path)
@@ -624,14 +794,29 @@ def upgrade_file(path) -> bool:
     ver = raw.get("version") or 1
     if ver >= VERSION:
         return False
-    old_global = legacy_global()
+    old_global = legacy_global() if ver < 3 else {}
     new = copy.deepcopy(raw)
     if ver < 2:
         new.pop("version", None)
-        new = with_own_styles(new, Config.model_validate(merge_layers([old_global, new])))
-    rest = split_machine(old_global)[1]
-    (rest.get("render") or {}).pop("styles", None)
-    fill_missing(new, rest)
+        merged_v2 = Config.model_validate(merge_layers([old_global, new]))
+        styles = {}
+        for name, st in merged_v2.render.styles.items():
+            d = st.model_dump()
+            if not d.get("base") and name in DEFAULT_STYLES:
+                d.pop("base", None)
+            styles[name] = d
+        new.setdefault("render", {})["styles"] = styles
+        new["version"] = 2
+    if ver < 3:
+        rest = split_machine(old_global)[1]
+        (rest.get("render") or {}).pop("styles", None)
+        (rest.get("render") or {}).pop("layouts", None)
+        fill_missing(new, rest)
+        new["version"] = 3
+    if ver < 4:
+        if isinstance(new.get("render"), dict):
+            migrate_v3_render(new["render"])
+        new = with_own_styles(new, Config.model_validate(merge_layers([new])))
     new["version"] = VERSION
     write_backup(path, f"v{ver}")
     path.write_text(tomli_w.dumps(new), encoding="utf-8")

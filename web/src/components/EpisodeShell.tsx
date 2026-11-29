@@ -50,7 +50,8 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
   // 这一集的设置：处理页、输出页编辑的就是这一份
   const doc = useMemo<ConfigDoc | null>(() => (s.config ? {
     kind: "episode", title: s.summary?.name ?? "", raw: s.config.project, effective: s.config.effective,
-    factory: s.config.factory?.styles ?? {}, save: (raw) => s.setConfig(raw), onError: s.setError, template, applyTemplate,
+    factory: s.config.factory?.styles ?? {}, factoryLayouts: s.config.factory?.layouts ?? {},
+    save: (raw) => s.setConfig(raw), onError: s.setError, template, applyTemplate,
   } : null), [s.config, s.summary?.name, s.setConfig, s.setError, template, applyTemplate]);
   const todo = d?.cues.filter((c) => c.review === "todo").length ?? 0;
   const stale = s.summary?.plan.filter((p) => !["done", "off", "empty"].includes(p.status)).length ?? 0;

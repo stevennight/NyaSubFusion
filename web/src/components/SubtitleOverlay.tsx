@@ -60,9 +60,9 @@ export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, o
           </div>
         );
       })}
-      {items.map((it, i) => (it.kind === "info"
-        ? <Info key={`${it.cue ?? i}-${it.start}`} it={it} preview={preview} k={k} ctl={ctl} hl={!!hl?.style && it.style === hl.style} />
-        : <Main key={`${it.cue ?? i}-${it.start}`} it={it} preview={preview} k={k} ctl={ctl} hl={hl} />))}
+      {items.map((it, i) => (
+        <Main key={`${it.cue ?? i}-${it.start}`} it={it} preview={preview} k={k} ctl={ctl} hl={hl} />
+      ))}
       {guides?.x.map((x) => <div key={`x${x}`} className="guide v" style={{ left: x }} />)}
       {guides?.y.map((y) => <div key={`y${y}`} className="guide h" style={{ top: y }} />)}
     </div>
@@ -203,12 +203,13 @@ const shift = (off: [number, number] | null) => (off ? ` translate(${off[0]}px, 
 
 function Main({ it, preview, k, ctl, hl }: { it: PreviewItem; preview: Preview; k: number; ctl?: Ctl; hl?: PreviewHl }) {
   const { off, props } = useDrag(it, ctl);
-  if (it.vchars && it.vbox) {  // 竖排台词：每个字按导出的 ASS 一样的位置放
+  const vHl = !!((hl?.style && it.style === hl.style) || (hl?.layout && it.layout === hl.layout));
+  if (it.vchars && it.vbox) {  // 竖排：每个字按导出的 ASS 一样的位置放
     const st = preview.styles[it.style!] ?? Object.values(preview.styles)[0];
     const css: CSSProperties = { ...styleCss(st, k) };
     const [bx, by, bw, bh] = it.vbox;
     return (
-      <div {...props} className={`near ${props.className ?? ""}${hl?.style && it.style === hl.style ? " hl" : ""}`}
+      <div {...props} className={`near ${props.className ?? ""}${vHl ? " hl" : ""}`}
            style={{ left: bx * k, top: by * k, width: bw * k, height: bh * k, transform: shift(off).trim() || undefined }}>
         {it.vchars.map(([x, y, ch], i) => (
           <span key={i} style={{ ...css, position: "absolute", left: (x - bx) * k, top: (y - by) * k, transform: "translate(-50%, -50%)" }}>{ch}</span>
@@ -216,7 +217,7 @@ function Main({ it, preview, k, ctl, hl }: { it: PreviewItem; preview: Preview; 
       </div>
     );
   }
-  // 手动放过位置或指定了九宫格停靠：按 an（默认 \an2 底边中点）对齐定位；否则居中，离底边 margin_v
+  // 手动放过位置、贴原文旁或九宫格停靠：按 an（默认 \an2 底边中点）对齐定位；否则居中，离底边 margin_v
   const an = it.an ?? 2;
   const tx = an % 3 === 1 ? "0" : an % 3 === 2 ? "-50%" : "-100%";
   const ty = an <= 3 ? "-100%" : an <= 6 ? "-50%" : "0";
@@ -227,50 +228,19 @@ function Main({ it, preview, k, ctl, hl }: { it: PreviewItem; preview: Preview; 
     : { bottom: (it.margin_v ?? 46) * k, ...(off ? { transform: shift(off).trim() } : {}) };
   return (
     <div {...props} className={`blk ${props.className ?? ""}`} style={at}>
-      {it.rows!.map((r, i) => {
+      {(it.rows ?? []).map((r, i) => {
         const st = preview.styles[r.style] ?? Object.values(preview.styles)[0];
         const css = styleCss(st, k);
         const rt: CSSProperties = { fontSize: `${r.rsize / st.size}em`, ...(r.rcolor ? { color: r.rcolor } : {}) };
+        const layMatch = hl?.layout ? it.layout === hl.layout && (hl.layer == null || r.layer === hl.layer) : hl?.layer != null && r.layer === hl.layer;
+        const rowHl = layMatch || (!!hl?.style && r.style === hl.style);
         return (
-          <div key={i} className={`ly ${it.type === "song" ? "song" : ""}${(hl?.layer != null && r.layer === hl.layer) || (hl?.style && r.style === hl.style) ? " hl" : ""}`}
+          <div key={i} className={`ly ${it.type === "song" ? "song" : ""}${rowHl ? " hl" : ""}`}
                style={{ ...css, height: r.height * k }}>
             {r.chunks.map(([t, ruby], j) => (ruby ? <ruby key={j}>{t}<rt style={rt}>{ruby}</rt></ruby> : <span key={j}>{t}</span>))}
           </div>
         );
       })}
-    </div>
-  );
-}
-
-function Info({ it, preview, k, ctl, hl }: { it: PreviewItem; preview: Preview; k: number; ctl?: Ctl; hl?: boolean }) {
-  const { off, props } = useDrag(it, ctl);
-  const st = preview.styles[it.style!] ?? Object.values(preview.styles)[0];
-  const css: CSSProperties = { ...styleCss(st, k) };
-  if (it.top) {
-    return (
-      <div {...props} className={`blk ${props.className ?? ""}`} style={{ top: "4%", ...(off ? { transform: shift(off).trim() } : {}) }}>
-        <div className={`ly${hl ? " hl" : ""}`} style={css}>{it.lines!.join("\n")}</div>
-      </div>
-    );
-  }
-  if (it.vchars && it.vbox) {  // 竖排：每个字按导出的 ASS 一样的位置放
-    const [bx, by, bw, bh] = it.vbox;
-    return (
-      <div {...props} className={`near ${props.className ?? ""}${hl ? " hl" : ""}`}
-           style={{ left: bx * k, top: by * k, width: bw * k, height: bh * k, transform: shift(off).trim() || undefined }}>
-        {it.vchars.map(([x, y, ch], i) => (
-          <span key={i} style={{ ...css, position: "absolute", left: (x - bx) * k, top: (y - by) * k, transform: "translate(-50%, -50%)" }}>{ch}</span>
-        ))}
-      </div>
-    );
-  }
-  const an = it.an ?? 2;
-  const tx = an % 3 === 1 ? "0" : an % 3 === 2 ? "-50%" : "-100%";
-  const ty = an <= 3 ? "-100%" : an <= 6 ? "-50%" : "0";
-  return (
-    <div {...props} className={`near ${props.className ?? ""}${hl ? " hl" : ""}`}
-         style={{ ...css, left: it.x! * k, top: it.y! * k, transform: `translate(${tx}, ${ty})${shift(off)}`, textAlign: an % 3 === 0 ? "right" : an % 3 === 2 ? "center" : "left" }}>
-      {it.lines!.join("\n")}
     </div>
   );
 }

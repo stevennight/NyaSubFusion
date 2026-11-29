@@ -4,7 +4,7 @@
 """
 from nyasub import lang
 from nyasub.core import config
-from nyasub.core.config import LayerCfg, ProfileCfg
+from nyasub.core.config import LayerCfg, LayoutCfg, ProfileCfg
 from nyasub.fusion.fuse import fuse
 from nyasub.llm.translate import apply_result, make_cue
 from nyasub.render import ass, layout
@@ -129,7 +129,7 @@ def test_info_rect_is_union_of_sources():
 def test_info_translation_avoids_other_screen_text():
     """标题只识别出下半部分的框：贴着框的上方会压到没识别全的大字（另一个框），要换个位置。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     cue = {"id": "q1", "start": 120, "end": 127, "type": "info", "onscreen": True, "rect": [0.04, 0.82, 0.66, 1.0],
            "orig": {"lang": "ja", "text": "あの手この手の物語"}, "tr": {"zh-Hans": {"text": "各式各样的故事"}}, "sources": ["o29"]}
     other = {"start": 120, "end": 127, "rect": [0.0, 0.55, 0.4, 0.8]}  # “冬を食べる”的大字
@@ -722,7 +722,7 @@ def test_refine_keeps_kind_when_mixed_up_or_batch_fails(tmp_path):
 def test_dialogue_slides_aside_from_name_card():
     """右下角的人名条只擦到台词右边一点：台词原高度往左挪开，不整块推到画面中间；整行的硬字幕照旧往上推。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     cue = {"id": "q385", "start": 1688.4, "end": 1696.9, "type": "narration", "onscreen": False,
            "orig": {"lang": "ja", "text": "もともと虫を食べる文化は"}, "tr": {"zh-Hans": {"text": "长野县各地原本都有食虫文化"}}}
     items = layout.build([cue], prof, cfg, "ja")
@@ -795,7 +795,7 @@ def test_caption_line_from_scene_box_waits_for_other_caption():
 def test_info_translation_beside_box_when_above_and_below_blocked():
     """标题卡第二行“鮭とば”：上面是第一行，下面到画面边了，译文放在右边，不跑到画面顶部。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     cue = {"id": "q449", "start": 1973.9, "end": 1980.5, "type": "info", "onscreen": True, "rect": [0.0492, 0.8306, 0.2742, 0.9931],
            "orig": {"lang": "ja", "text": "鮭とば"}, "tr": {"zh-Hans": {"text": "鲑鱼干"}}, "sources": ["o778"]}
     first_line = {"start": 1972.9, "end": 1980.5, "rect": [0.0211, 0.7472, 0.1922, 0.8514]}
@@ -844,7 +844,7 @@ def test_vertical_name_card_translation_is_vertical(tmp_path):
     """竖排人名条的中文译文也竖排：按空格分列（头衔一列、名字一列，从右往左），贴在竖条外侧；
     导出的 ASS 一个字一个事件；关掉开关、或者译成英文的照旧横排。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     rect = [0.527, 0.25, 0.612, 0.71]
     cue = {"id": "q1", "start": 10, "end": 14, "type": "info", "onscreen": True, "rect": rect,
            "orig": {"lang": "ja", "text": "富士製紙協同組合\n相原和生さん"}, "tr": {"zh-Hans": {"text": "富士造纸合作社 相原和生"}}, "sources": ["o1"]}
@@ -861,12 +861,14 @@ def test_vertical_name_card_translation_is_vertical(tmp_path):
     ass.write(out, items, prof, cfg.render.styles, 16 / 9, [])
     ev = [l for l in out.read_text(encoding="utf-8-sig").splitlines() if l.startswith("Dialogue")]
     assert len(ev) == 11 and all("{\\an5\\pos(" in l for l in ev)
-    # 关掉开关：横排
-    prof2 = ProfileCfg(name="t", layers=[LayerCfg(role="translation")], info_vertical=False)
+    # 关掉竖排：横排
+    cfg.render.layouts["info_h"] = LayoutCfg(layers=[LayerCfg(role="translation", style="info")], placement="near", vertical="horizontal")
+    prof2 = ProfileCfg(name="t", default_layout="translation", type_layouts={"info": "info_h", "name": "info_h", "title": "info_h"})
     assert "vchars" not in ass.place(layout.build([cue], prof2, cfg, "ja"), prof2, cfg.render.styles, 16 / 9, [])[3][0]
     # 译成英文：横排
     en = dict(cue, tr={"en": {"text": "Kazuo Aihara"}})
-    prof3 = ProfileCfg(name="t", layers=[LayerCfg(role="translation", lang="en")])
+    cfg.render.layouts["info_en"] = LayoutCfg(layers=[LayerCfg(role="translation", lang="en", style="info")], placement="near")
+    prof3 = ProfileCfg(name="t", default_layout="translation", type_layouts={"info": "info_en", "name": "info_en", "title": "info_en"})
     assert "vchars" not in ass.place(layout.build([en], prof3, cfg, "ja"), prof3, cfg.render.styles, 16 / 9, [])[3][0]
 
 
@@ -883,7 +885,7 @@ def test_vertical_columns_space_vs_newline():
     assert ass.vertical_columns("东京都 新宿区 歌舞伎町", 8) == [["东", "京", "都", "", "新", "宿", "区"], list("歌舞伎町")]
     # 4. 整段渲染：单列含空格只输出 4 个可见字事件，但中间留出一格竖向间距
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     cue = {"id": "q_v", "start": 1, "end": 5, "type": "info", "onscreen": True, "rect": [0.78, 0.15, 0.86, 0.85],
            "orig": {"lang": "ja", "text": "水都 新潟"}, "tr": {"zh-Hans": {"text": "水都 新潟"}}, "sources": ["o1"]}
     _, _, _, placed = ass.place(layout.build([cue], prof, cfg, "ja"), prof, cfg.render.styles, 16 / 9, [])
@@ -899,7 +901,7 @@ def test_vertical_columns_space_vs_newline():
 def test_dialogue_vertical_preset_and_manual_override(tmp_path):
     """台词跟着竖排画面字时自动竖排；台词和说明都可以手动强制横排 / 竖排，并正常导出 ASS。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     vrect = [0.75, 0.2, 0.81, 0.72]   # 竖排框
     hrect = [0.2, 0.8, 0.8, 0.88]     # 横排框
     dlg = {"id": "q1", "start": 1, "end": 4, "type": "dialogue", "onscreen": True, "near": vrect,
@@ -933,7 +935,8 @@ def test_align_corner_presets_and_ass_export(tmp_path):
     """手动指定九宫格停靠角（如左上角 \\an7 放背景歌词、右上角 \\an9）：
     1. 预览坐标与 ASS 标签一致；2. 不和底部普通台词互相截断时间；3. 带注音时也按左/右对齐。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="original"), LayerCfg(role="translation")])
+    cfg.render.layouts["orig_tr"] = LayoutCfg(layers=[LayerCfg(role="original"), LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="orig_tr")
     song_tl = {"id": "s1", "start": 10.0, "end": 16.0, "type": "song", "onscreen": False, "align": 7,
                "orig": {"lang": "ja", "text": "こつんと街を打つ"}, "tr": {"zh-Hans": {"text": "轻敲街道"}}, "sources": ["a1"]}
     dlg_bot = {"id": "d1", "start": 12.0, "end": 15.0, "type": "dialogue", "onscreen": False,
@@ -961,7 +964,7 @@ def test_vertical_info_slides_beside_sibling_and_centers_vertically():
     """1. 并排的竖排说明（如作词/作曲两列都在右侧贴边）：第二条应沿同侧顺延排在第一条旁边同高度，不飞到画面顶部正中；
     2. 超高大字竖排标题（如水都 新潟）：译文在原竖条高度内垂直居中。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     c1 = {"id": "q253", "start": 10.0, "end": 20.0, "type": "info", "onscreen": True,
           "rect": [0.9461, 0.5986, 0.9789, 0.8389],
           "orig": {"lang": "ja", "text": "作詞北原白秋"}, "tr": {"zh-Hans": {"text": "作词 北原白秋"}}, "sources": ["o1"]}
@@ -1033,7 +1036,7 @@ def test_decoupled_position_and_text_align(tmp_path):
     1. 横排停靠左上角（align=7）同时设居中对齐（text_align='center'）→ 仍在左上角，但 ASS 用 \\an8 居中；
     2. 竖排多列（2 字 vs 4 字）支持顶对齐 / 垂直居中 / 底对齐。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
     # 1. 横排：左上角 + 居中对齐
     c_h = {"id": "h1", "start": 1.0, "end": 4.0, "type": "song", "onscreen": False,
            "align": 7, "text_align": "center",
@@ -1177,7 +1180,7 @@ def test_refine_miss_found_by_local_a_moment_later_not_added(tmp_path, monkeypat
 def test_dialogue_can_follow_its_screen_text():
     """画面上打出来的台词默认在底部；选了跟着那块画面字，就贴在那块字旁边，和底部同时说的另一句各放各的。"""
     cfg = config.Config()
-    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    prof = ProfileCfg(name="t", default_layout="translation")
 
     def cue(i, text, near=None):
         return {"id": i, "start": 10.0, "end": 14.0, "type": "dialogue", "onscreen": True, "sources": [],

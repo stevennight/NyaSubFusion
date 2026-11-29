@@ -54,8 +54,10 @@ export interface Cue {
   vertical?: boolean | null;                       // 手动指定竖排 / 横排（null = 自动）
   align?: number | null;                           // 画面停靠位置（九宫格 1-9；null = 自动）
   text_align?: "start" | "center" | "end" | null;  // 独立的文字对齐（横排：左/中/右，竖排：顶/中/底；null = 默认）
+  layout?: string | null;                          // 手动指定的版式（null = 按类型映射）
   parts_type?: (string | null)[] | null;        // 每段单独的类型（null = 跟随整条）
   parts_show?: ("on" | "off" | null)[] | null;  // 每段单独指定原文显示 / 不显示
+  parts_layout?: (string | null)[] | null;      // 每段单独指定的版式（null = 跟随整条）
 }
 
 export type Seg = [string] | [string, string] | [string, string, string];
@@ -97,15 +99,16 @@ export interface Style {
 
 export interface PreviewRow { style: string; role: string; layer?: number; chunks: [string, string | null][]; rsize: number; rcolor: string; height: number }
 export interface PreviewItem {
-  kind: "main" | "info"; start: number; end: number; sources: string[];
+  kind: "main" | "info"; placement?: "bottom" | "near" | "dock"; layout?: string;
+  start: number; end: number; sources: string[];
   margin_v?: number; rows?: PreviewRow[]; type?: string;
   style?: string; lines?: string[]; top?: boolean; an?: number; x?: number | null; y?: number | null;
   cue?: string; moved?: boolean; align?: number | null;   // 属于哪条字幕；是不是手动拖过位置；手动指定的对齐锚点
-  vbox?: [number, number, number, number];   // 竖排说明译文：整块的左、上、宽、高
-  vchars?: [number, number, string][];       // 竖排说明译文：每个字的中心和字
+  vbox?: [number, number, number, number];   // 竖排：整块的左、上、宽、高
+  vchars?: [number, number, string][];       // 竖排：每个字的中心和字
 }
-/** 预览里要框出来的：某个图层，或者用某个样式的所有行（含说明文字） */
-export interface PreviewHl { layer?: number; style?: string }
+/** 预览里要框出来的：某个版式的某个图层，或者用某个样式的所有行 */
+export interface PreviewHl { layout?: string; layer?: number; style?: string }
 export interface Preview { profile: string | null; profiles: string[]; px: number; py: number; styles: Record<string, Style>; items: PreviewItem[] }
 
 export interface LangInfo { code: string; name: string; annotations: string[]; translit: string | null; line_chars: number; word_based: boolean }
@@ -120,9 +123,18 @@ export interface Layer {
   role: "original" | "translation" | "transliteration"; lang: string; of: string; show: "on" | "off" | "auto";
   style: string; max_chars: number; annotate: Annotate; tone: "mark" | "number" | "none";
 }
+export interface Layout {
+  layers: Layer[];
+  placement: "bottom" | "near" | "dock";
+  align: number;
+  text_align: "auto" | "start" | "center" | "end";
+  vertical: "auto" | "horizontal" | "vertical";
+  base?: string;
+}
 export interface Profile {
-  name: string; enabled: boolean; format: "ass" | "srt"; filename: string; layers: Layer[];
-  info_mode: "near" | "top" | "off"; info_style: string; info_vertical?: boolean; avoid_hardsub: boolean; max_lines: number; min_duration: number;
+  name: string; enabled: boolean; format: "ass" | "srt"; filename: string;
+  default_layout: string; type_layouts: Record<string, string>; follow_cue_layout: boolean;
+  avoid_hardsub: boolean; max_lines: number; min_duration: number;
   simultaneous?: "stack" | "merge";   // 几乎同时开始的几条字幕：分开显示（上下错开）/ 合成一屏
 }
 export type Cfg = Record<string, any>;
@@ -213,7 +225,7 @@ export interface MediaInfo {
 /** 项目的配置：这一集的、这一集合并后实际用的、所属作品的默认设置（两份各自独立；没有所属作品时 series 为 null） */
 export interface ConfigState {
   project: Cfg; effective: Cfg; files?: string[];
-  factory?: { styles: Record<string, Style> };   // 出厂样式（只读）
+  factory?: { styles: Record<string, Style>; layouts?: Record<string, Layout> };   // 出厂样式与版式（只读）
   series?: { name: string; raw: Cfg; effective: Cfg } | null;
 }
 
@@ -228,8 +240,8 @@ export interface TemplateInfo {
   effective?: Cfg; changes?: Change[];
 }
 export interface PresetInfo { id: string; name: string; desc: string; builtin: boolean; default: boolean }
-export interface PresetDoc { id: string; name: string; builtin: boolean; raw: Cfg; effective: Cfg; factory: { styles: Record<string, Style> } }
+export interface PresetDoc { id: string; name: string; builtin: boolean; raw: Cfg; effective: Cfg; factory: { styles: Record<string, Style>; layouts?: Record<string, Layout> } }
 export interface SeriesDoc {
-  name: string; has_settings: boolean; raw: Cfg; effective: Cfg; factory: { styles: Record<string, Style> };
+  name: string; has_settings: boolean; raw: Cfg; effective: Cfg; factory: { styles: Record<string, Style>; layouts?: Record<string, Layout> };
   episodes: { pid: string; name: string; video: string; exists: boolean; running: boolean; diff: number | null; failed?: Failed | null }[];
 }   // 用作品设置覆盖这一集 / 用这一集的设置覆盖作品

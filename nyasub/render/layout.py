@@ -1,7 +1,9 @@
-"""排版（与输出格式无关）：按输出方案取图层 → 规范化 → 断行 → 长句拆条 → 注音 / 转写 → 消除重叠。
+"""排版（与输出格式无关）：按字幕文件与版式解析图层 → 规范化 → 断行 → 长句拆条 → 注音 / 转写 → 消除重叠。
 
 产出的“排版条目”交给 ass.py / srt.py 写文件：
-    {"start", "end", "kind": "main" | "info", "layers": [(LayerCfg, 语言, 行列表)], "rect"?, "sources"}
+    {"start", "end", "kind": "main" | "info", "placement": "bottom" | "near" | "dock",
+     "layout": 版式名, "layers": [(LayerCfg, 语言, 行列表)], "layer_indices": [图层序号],
+     "ass_layer": 0 | 1, "rect"?, "near"?, "pos"?, "align"?, "text_align"?, "vertical"?, "sources"}
 每一行是若干块 [(文字, 注音或 None)]；没有注音的行就是一块。
 """
 from .. import lang
@@ -9,7 +11,6 @@ from ..core import segments
 from ..env import log
 from ..lang import ruby
 
-NEAR_TYPES = ("info", "name", "title")
 _warned = set()
 
 
@@ -23,26 +24,49 @@ def plain(line):
     return "".join(t for t, _ in line)
 
 
-def resolve_layers(profile, src_code, targets):
-    """方案里实际要输出的图层：[(LayerCfg, 语言代码)]；转写层的语言是被转写那一层的语言。"""
+def resolve_layout_name(profile, cue_type, cue_layout=None, seg_type=None, seg_layout=None):
+    """解析这一条（或这一段）字幕在当前字幕文件下应该用哪个版式名；返回 None 表示不输出。
+
+    优先级：
+      1) 单段 / 单条显式指定的版式（仅当 profile.follow_cue_layout 为 True）
+      2) 字幕文件的按类型映射（profile.type_layouts[effective_type]；"off" 表示不输出）
+      3) 字幕文件的默认版式（profile.default_layout）
+    """
+    if getattr(profile, "follow_cue_layout", True):
+        picked = seg_layout or cue_layout
+        if picked:
+            return None if picked == "off" else picked
+    eff_type = seg_type or cue_type or "dialogue"
+    tmap = getattr(profile, "type_layouts", None) or {}
+    if eff_type in tmap:
+        mapped = tmap[eff_type]
+        if mapped == "off":
+            return None
+        if mapped:
+            return mapped
+    return getattr(profile, "default_layout", "bilingual")
+
+
+def resolve_layers(layout_cfg, src_code, targets, label=""):
+    """一个版式里实际要输出的图层：[(原始图层下标, LayerCfg, 语言代码)]；转写层的语言是被转写那一层的语言。"""
     out = []
-    for ly in profile.layers:
+    for idx, ly in enumerate(layout_cfg.layers):
         if ly.show == "off":
             continue
         if ly.role == "original":
-            out.append((ly, src_code))
+            out.append((idx, ly, src_code))
         elif ly.role == "translation":
-            out.append((ly, lang.canonical(ly.lang or targets[0])))
+            out.append((idx, ly, lang.canonical(ly.lang or targets[0])))
         else:
             code = src_code if ly.of == "original" else lang.canonical(ly.of)
             if not lang.get(code).translit_name:
-                _warn(("translit", code), f"提示：{lang.get(code).name}没有整行转写，方案「{profile.name}」的转写层跳过")
+                _warn(("translit", code), f"提示：{lang.get(code).name}没有整行转写，版式「{label}」的转写层跳过")
                 continue
-            out.append((ly, code))
-    for ly, code in out:
+            out.append((idx, ly, code))
+    for _, ly, code in out:
         k = ly.annotate.kind
         if k != "none" and k not in lang.get(code).annotations:
-            _warn(("annot", code, k), f"提示：{lang.get(code).name}不支持「{k}」注音，方案「{profile.name}」的这一层不注音")
+            _warn(("annot", code, k), f"提示：{lang.get(code).name}不支持「{k}」注音，版式「{label}」的这一层不注音")
     return out
 
 
@@ -59,42 +83,47 @@ def _max_chars(ly, pack, opts):
 def build(cues, profile, cfg, src_code, tokens=None):
     """tokens：{cue_id: {"orig": 注音词, "tr": {语言: 注音词}}}，来自 annotate 步骤；没有就不注音。"""
     targets = [lang.canonical(t) for t in cfg.project.targets]
-    layers = resolve_layers(profile, src_code, targets)
-    if not layers:
-        return []
-    seen = [set() for _ in layers]  # scope = first：每层记录已经注过的词
-    main, info = [], []
+    seen = {}  # (layout_name, orig_layer_idx) → set()，用于 scope = first
+    all_items = []
     for cue in sorted(cues, key=lambda c: c["start"]):
-        if cue.get("type") in NEAR_TYPES:
-            if profile.info_mode != "off":
-                item = _info_item(cue, layers, cfg)
-                if item:
-                    info.append(item)
-            continue
-        main += _expand(cue, layers, profile, cfg, (tokens or {}).get(cue.get("id"), {}), seen)
-    # 手动放过位置、指定了停靠/对齐、跟着画面字、或手动竖排的字幕各放各的（常常就是为了和别的字幕同时显示），不参与“后一句开始时前一句结束”
-    is_fixed = lambda m: bool(m.get("pos") or m.get("near") or m.get("vertical") is True or m.get("align") is not None)
-    fixed = [m for m in main if is_fixed(m)]
-    main = _extend_short(_resolve_overlaps([m for m in main if not is_fixed(m)],
-                                           merge=profile.simultaneous == "merge"),
-                         profile.min_duration)
-    return main + fixed + info
+        all_items += _expand(cue, profile, cfg, src_code, targets, (tokens or {}).get(cue.get("id"), {}), seen)
+    # 停靠 / 贴原文旁 / 手动放过位置 / 跟着画面字 / 手动竖排的字幕各放各的，不参与“后一句开始时前一句结束”
+    is_fixed = lambda m: bool(
+        m.get("placement") != "bottom"
+        or m.get("pos")
+        or m.get("near")
+        or m.get("vertical") is True
+        or m.get("align") is not None
+    )
+    fixed = [m for m in all_items if is_fixed(m)]
+    bottom = _extend_short(
+        _resolve_overlaps([m for m in all_items if not is_fixed(m)], merge=profile.simultaneous == "merge"),
+        profile.min_duration,
+    )
+    return bottom + fixed
 
 
 def _pos(cue):
-    """手动拖过的位置：[x, y]（相对画面宽高 0~1，是字幕块底边中点）；没有或不合法返回 None。"""
+    """手动拖过的位置：[x, y]（相对画面宽高 0~1，是字幕块锚点）；没有或不合法返回 None。"""
     p = cue.get("pos")
     if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(v, (int, float)) for v in p):
         return [min(max(float(p[0]), 0.0), 1.0), min(max(float(p[1]), 0.0), 1.0)]
     return None
 
 
-def _near(cue):
-    """台词 / 旁白选了跟着画面上哪块字显示：那块字的框 [x0, y0, x1, y1]（0~1）；没选（显示在底部）返回 None。"""
-    r = cue.get("near")
+def _rect_box(r):
     if isinstance(r, (list, tuple)) and len(r) == 4 and all(isinstance(v, (int, float)) for v in r) and r[0] < r[2] and r[1] < r[3]:
         return [min(max(float(v), 0.0), 1.0) for v in r]
     return None
+
+
+def _near(cue):
+    """台词 / 旁白选了跟着画面上哪块字显示：那块字的框 [x0, y0, x1, y1]（0~1）；没选返回 None。"""
+    return _rect_box(cue.get("near"))
+
+
+def _rect(cue):
+    return _rect_box(cue.get("rect"))
 
 
 def _vertical_opt(cue):
@@ -122,22 +151,6 @@ def _source_of(cue, ly, code):
     return (cue.get("tr", {}).get(code) or {}).get("text", ""), code
 
 
-def _info_item(cue, layers, cfg):
-    """说明类：用第一个有译文的译文层；没有译文层就用原文层。"""
-    for ly, code in sorted((x for x in layers if x[0].role != "transliteration"), key=lambda x: x[0].role != "translation"):
-        text = _source_of(cue, ly, code)[0].replace("｜", "")
-        if text:
-            pack = lang.get(code)
-            opts = _opts(cfg, code)
-            shown = pack.display(text, opts)
-            lines = pack.wrap(shown, _max_chars(ly, pack, opts) + 4)
-            return {"start": cue["start"], "end": cue["end"], "kind": "info", "layers": [(ly, code, [[(l, None)] for l in lines])],
-                    "text": shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
-                    "rect": cue.get("rect"), "sources": cue.get("sources", []), "cue": cue.get("id"), "pos": _pos(cue),
-                    "vertical": _vertical_opt(cue), "align": _align_opt(cue), "text_align": _text_align_opt(cue)}
-    return None
-
-
 def _screens(pack, text, maxc, max_lines):
     """一段放不下的文字分成几屏，每屏折行后不超过 max_lines 行：[[这一屏的行]]。
     先按原来的换行分（两个人的话、标题的两行），一行太长的在空格 / 标点处切开（pack.split 会吸附到附近的断点），
@@ -163,11 +176,70 @@ def _screens(pack, text, maxc, max_lines):
     return [s[i:i + max_lines] for s in screens for i in range(0, len(s), max_lines)] or [[]]
 
 
-def _expand(cue, layers, profile, cfg, tok, seen):
+def _expand(cue, profile, cfg, src_code, targets, tok, seen):
     """一条字幕 → 一条或几条（按“｜”或按长度拆）。
-    时间：有 parts（每段按来源字幕算好的时间）就按段用；段内再按长度拆的、或者没有 parts 的，按主图层字数分配。
-    原文和译文的“｜”段数对不上时（大模型拿它当换行用）不按“｜”分，当成一整句按长度断。"""
+    多段字幕如果各段解析出的版式不同，按段拆成独立单段分别按各自版式排版；相同版式则整条一起排版。"""
     bars = segments.bars_ok(cue)
+    n_seg = len(segments.pieces(cue["orig"]["text"])) if bars else 0
+    if n_seg >= 2:
+        per_seg = lambda key: cue.get(key) if len(cue.get(key) or []) == n_seg else None
+        seg_type, seg_lay = per_seg("parts_type"), per_seg("parts_layout")
+        names = [
+            resolve_layout_name(
+                profile,
+                cue.get("type"),
+                cue.get("layout"),
+                seg_type[k] if seg_type else None,
+                seg_lay[k] if seg_lay else None,
+            )
+            for k in range(n_seg)
+        ]
+        if len(set(names)) == 1:
+            return [] if names[0] is None else _expand_with_layout(cue, names[0], profile, cfg, src_code, targets, tok, seen)
+        # 各段使用了不同版式：按每段的时间拆成单段分别套用各自版式
+        orig_ps = segments.pieces(cue["orig"]["text"])
+        parts = cue.get("parts") if (cue.get("parts") and len(cue.get("parts")) == n_seg) else segments.proportional(cue)
+        seg_show, pon = per_seg("parts_show"), per_seg("parts_onscreen")
+        out = []
+        for k in range(n_seg):
+            if names[k] is None:
+                continue
+            sub_tr = {}
+            for code, v in (cue.get("tr") or {}).items():
+                ps = segments.pieces(v.get("text", ""))
+                if len(ps) == n_seg:
+                    sub_tr[code] = {"text": ps[k]}
+            sub = dict(
+                cue,
+                start=parts[k][0],
+                end=parts[k][1],
+                orig={"lang": cue["orig"]["lang"], "text": orig_ps[k]},
+                tr=sub_tr,
+                type=(seg_type[k] if seg_type and seg_type[k] else None) or cue.get("type"),
+                layout=(seg_lay[k] if seg_lay and seg_lay[k] else None) or cue.get("layout"),
+                show_orig=(seg_show[k] if seg_show and seg_show[k] else None) or cue.get("show_orig"),
+                onscreen=bool(pon[k]) if pon is not None else bool(cue.get("onscreen")),
+            )
+            for drop_k in ("parts", "parts_type", "parts_show", "parts_layout", "parts_onscreen"):
+                sub.pop(drop_k, None)
+            out += _expand_with_layout(sub, names[k], profile, cfg, src_code, targets, tok, seen)
+        return out
+
+    lname = resolve_layout_name(profile, cue.get("type"), cue.get("layout"))
+    if lname is None:
+        return []
+    return _expand_with_layout(cue, lname, profile, cfg, src_code, targets, tok, seen)
+
+
+def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, seen):
+    """在确定版式下把一条字幕展开成 1 条或多条排版条目。"""
+    lcfg = cfg.render.layout(layout_name)
+    layers = resolve_layers(lcfg, src_code, targets, label=layout_name)
+    if not layers:
+        return []
+
+    placement = lcfg.placement
+    bars = segments.bars_ok(cue) and placement != "near"
     n_seg = len(segments.pieces(cue["orig"]["text"])) if bars else 0
     per_seg = lambda key: cue.get(key) if n_seg and len(cue.get(key) or []) == n_seg else None
     seg_show, seg_type, pon = per_seg("parts_show"), per_seg("parts_type"), per_seg("parts_onscreen")
@@ -184,25 +256,75 @@ def _expand(cue, layers, profile, cfg, tok, seen):
             return False
         return bool(pon[k]) if pon and k is not None else bool(cue.get("onscreen"))
 
-    # 整条都不显示原文时这一层整个跳过；有一段要显示就保留，到每一屏再按段决定
     hidden = lambda ly: all(orig_hidden(ly, k) for k in range(n_seg)) if n_seg else orig_hidden(ly)
-    has_orig_shown = any(ly.role == "original" and not hidden(ly) for ly, _ in layers)
-    any_tr = any(_source_of(cue, ly, code)[0] for ly, code in layers if ly.role == "translation")
+    has_orig_shown = any(ly.role == "original" and not hidden(ly) for _, ly, _ in layers)
+    any_tr = any(_source_of(cue, ly, code)[0] for _, ly, code in layers if ly.role == "translation")
     fell_back = False
-    texts = []  # [(图层序号, ly, 语言, 文字, 注音词的键)]
-    for li, (ly, code) in enumerate(layers):
+    texts = []  # [(原始图层下标, ly, 语言, 文字, 注音词的键)]
+    for orig_idx, ly, code in layers:
         if hidden(ly):
             continue
         t, key = _source_of(cue, ly, code)
         if not t and ly.role == "translation" and not any_tr and not has_orig_shown and not fell_back:
             t, key, code = cue["orig"]["text"], "orig", cue["orig"]["lang"]  # 一条译文都没有时显示原文（只显示一次）
             fell_back = True
-        if t and not bars and ly.role != "translation":  # 段数对不上：原文不按“｜”分，跟着译文的分屏按比例切
+        if t and placement == "near":
+            t = t.replace("｜", "")
+        elif t and not bars and ly.role != "translation":  # 段数对不上：原文不按“｜”分，跟着译文的分屏按比例切
             t = t.replace("｜", " " if lang.get(code).word_based else "")
         if t:
-            texts.append((li, ly, code, t, key))
+            texts.append((orig_idx, ly, code, t, key))
     if not texts or all(ly.role == "transliteration" for _, ly, _, _, _ in texts):
         return []
+
+    # 生效属性：单条手动微调 > 版式设定 > 自动
+    cue_align = _align_opt(cue)
+    eff_align = cue_align if cue_align is not None else (lcfg.align if placement == "dock" else None)
+    cue_ta = _text_align_opt(cue)
+    eff_ta = cue_ta or (lcfg.text_align if lcfg.text_align != "auto" else None)
+    cue_v = _vertical_opt(cue)
+    if cue_v is not None:
+        eff_v = cue_v
+    elif lcfg.vertical == "vertical":
+        eff_v = True
+    elif lcfg.vertical == "horizontal":
+        eff_v = False
+    else:
+        eff_v = None
+    eff_near = _near(cue) or (_rect(cue) if placement == "near" else None)
+    ass_layer = 1 if placement == "near" else 0
+    kind = "info" if placement == "near" else "main"
+
+    # placement == "near"：整块贴在画面字旁，不按 max_lines 切分成多屏（与旧说明文字行为一致）
+    if placement == "near":
+        lys, lidxs = [], []
+        first_shown = ""
+        for orig_idx, ly, code, t, key in texts:
+            pack, opts = lang.get(code), _opts(cfg, code)
+            shown = pack.display(t, opts)
+            if not first_shown:
+                first_shown = shown
+            if ly.role == "transliteration":
+                lines = [shown]
+            else:
+                lines = pack.wrap(shown, _max_chars(ly, pack, opts) + 4)
+            words = tok.get("orig") if key == "orig" else tok.get("tr", {}).get(key)
+            dec = _decorate(lines, ly, code, words, seen.setdefault((layout_name, orig_idx), set()), profile)
+            if dec:
+                lys.append((ly, code, dec))
+                lidxs.append(orig_idx)
+        if not lys:
+            return []
+        return [{
+            "start": cue["start"], "end": cue["end"], "kind": kind, "placement": placement,
+            "layout": layout_name, "type": cue.get("type"), "cue": cue.get("id"),
+            "pos": _pos(cue), "near": eff_near, "rect": _rect(cue),
+            "vertical": eff_v, "align": eff_align, "text_align": eff_ta,
+            "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
+            "text": first_shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
+            "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
+        }]
+
     # 主图层：第一个译文层（没有就第一个非转写层），决定怎么拆
     pi = next((i for i, x in enumerate(texts) if x[1].role == "translation"),
               next(i for i, x in enumerate(texts) if x[1].role != "transliteration"))
@@ -236,7 +358,6 @@ def _expand(cue, layers, profile, cfg, tok, seen):
             per_layer.append([pack.wrap(p, _max_chars(ly, pack, opts))[: profile.max_lines] if p else [] for p in parts])
 
     parts = cue.get("parts") if bars else None
-    # 分段里画面上已经有原文的那几段：这几屏不再显示原文（其他段照常显示）
     if parts and len(parts) == len(p_pieces):
         spans = []
         for k, (a, b) in enumerate(parts):
@@ -246,18 +367,26 @@ def _expand(cue, layers, profile, cfg, tok, seen):
         spans = [(cue["end"] - cue["start"]) * w / sum(weights) for w in weights]
     out, t0 = [], cue["start"]
     for gi, d in enumerate(spans):
-        lys = []
-        for i, (li, ly, code, _, key) in enumerate(texts):
+        lys, lidxs = [], []
+        for i, (orig_idx, ly, code, _, key) in enumerate(texts):
             lines = per_layer[i][gi]
             if not lines or (n_seg and orig_hidden(ly, groups[gi][0])):
                 continue
             words = tok.get("orig") if key == "orig" else tok.get("tr", {}).get(key)
-            lys.append((ly, code, _decorate(lines, ly, code, words, seen[li], profile)))
-        lys = [x for x in lys if x[2]]
+            dec = _decorate(lines, ly, code, words, seen.setdefault((layout_name, orig_idx), set()), profile)
+            if dec:
+                lys.append((ly, code, dec))
+                lidxs.append(orig_idx)
         if lys:
-            typ = (seg_type[groups[gi][0]] if seg_type and n_seg else None) or cue.get("type")  # 这一段单独设了类型就用它
-            out.append({"start": round(t0, 3), "end": round(t0 + d, 3), "kind": "main", "type": typ, "cue": cue.get("id"), "pos": _pos(cue), "near": _near(cue),
-                        "vertical": _vertical_opt(cue), "align": _align_opt(cue), "text_align": _text_align_opt(cue), "layers": lys, "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False)})
+            typ = (seg_type[groups[gi][0]] if seg_type and n_seg else None) or cue.get("type")
+            out.append({
+                "start": round(t0, 3), "end": round(t0 + d, 3), "kind": kind, "placement": placement,
+                "layout": layout_name, "type": typ, "cue": cue.get("id"),
+                "pos": _pos(cue), "near": eff_near, "rect": _rect(cue),
+                "vertical": eff_v, "align": eff_align, "text_align": eff_ta,
+                "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
+                "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
+            })
         t0 += d
     return out
 
@@ -317,12 +446,11 @@ def _resolve_overlaps(items, min_dur=0.6, merge=False):
         prev = out[-1] if out else None
         if merge and prev and c["start"] < prev["end"] - 0.05 and c["start"] - prev["start"] < min_dur:
             prev["layers"] = prev["layers"] + c["layers"]
+            prev["layer_indices"] = prev.get("layer_indices", []) + c.get("layer_indices", [])
             prev["end"] = max(prev["end"], c["end"])
             prev["sources"] = prev.get("sources", []) + c.get("sources", [])
             continue
         for p in out:
-            # 叠一点点也要截（以前叠不到 0.05 秒的不管）：播放器在叠着的那一两帧里把后一句往上推、前一句一消失又掉回来，
-            # 看着像字幕出来以后往下掉一下（「吉原商店街の有志…」和前一句叠了 0.013 秒）
             if p["end"] > c["start"] and c["start"] - p["start"] >= min_dur:
                 p["end"] = c["start"]
         out.append(dict(c))
@@ -345,11 +473,7 @@ def _is_asr_only(item) -> bool:
 
 
 def apply_reading_buffer(items, lead_in: float = 0.08, lead_out: float = 0.35, min_gap: float = 0.05):
-    """在翻译结果落盘前（审校页展示之前）一次性施加温和阅读缓冲，确保审校页与导出字幕所见即所得（WYSIWYG）：
-    - 仅对纯语音来源（sources 全为 a*）的非硬字幕条目生效（广播字幕/画面字/手工时间轴自带留白，不额外拉动）；
-    - 在前后存在空档时，句首最多提前 lead_in 秒、句尾最多延后 lead_out 秒，让眼睛更舒服；
-    - 与相邻不重叠的字幕之间始终保留至少 min_gap（50ms）空隙，绝不制造新重叠；
-    - 导出排版层不再二次叠加缓冲，避免覆盖或拉偏用户在审校页的手动微调。"""
+    """在翻译结果落盘前（审校页展示之前）一次性施加温和阅读缓冲，确保审校页与导出字幕所见即所得（WYSIWYG）。"""
     if not items or (lead_in <= 0 and lead_out <= 0):
         return items
     n = len(items)

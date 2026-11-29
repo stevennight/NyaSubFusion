@@ -6,7 +6,7 @@ import { DROP } from "../components/SubtitleOverlay";
 import { Timeline } from "../components/Timeline";
 import { usePeaks, usePreview } from "../hooks";
 import { useStore } from "../store";
-import type { Candidate, Cue, EditResult, FusedItem, Profile, Word } from "../types";
+import type { Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, Word } from "../types";
 import { FLAG_LBL, fmt, fmtHms, langName, SRC_LBL, TYPE_LBL } from "../util";
 
 type Filter = "all" | "todo" | "flag" | "asr" | "ocr";
@@ -634,13 +634,14 @@ export function EditorPage() {
         </div>
       </div>
       <aside className="inspector">
-        {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show])} cue={selected} index={cues.indexOf(selected)} onStep={step}
+        {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout])} cue={selected} index={cues.indexOf(selected)} onStep={step}
                                time={time} prev={cues[cues.indexOf(selected) - 1]} next={cues[cues.indexOf(selected) + 1]} target={target} onHint={setHint}
                                onSplit={() => edit(() => api.splitCue(s.pid!, selected.id, time), "已拆成两条")}
                                onPieces={(body) => edit(() => api.cuePieces(s.pid!, selected.id, body),
                                  body.action === "join" ? "已合成一段" : body.action === "cut" ? "已分成两段"
                                    : body.action === "swap" ? "已交换两段的顺序"
                                    : body.action === "show" ? "已更改这一段的原文显示"
+                                   : body.action === "layout" ? "已更改这一段的版式"
                                    : body.action === "type" ? (["info", "name", "title"].includes(body.type ?? "") ? "这一段已拆成单独的说明" : "已更改这一段的类型")
                                    : body.at === "all" ? "已全部拆成单独的字幕" : "已拆成两条字幕")}
                                onMergeUp={() => { const p = cues[cues.indexOf(selected) - 1]; setHint(null); edit(() => api.mergeNext(s.pid!, p.id), `已和上面的 #${cues.indexOf(selected)} 合并`); }}
@@ -660,7 +661,8 @@ function Pieces({ cue, text }: { cue: Cue; text: string }) {
 
 type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: "cut"; t: number }
   | { action: "swap"; seg: number; with: number }
-  | { action: "type"; seg: number; type: string | null } | { action: "show"; seg: number; show: "on" | "off" | null };
+  | { action: "type"; seg: number; type: string | null } | { action: "show"; seg: number; show: "on" | "off" | null }
+  | { action: "layout"; seg: number; layout: string | null };
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
@@ -678,8 +680,15 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
   const s = useStore();
   const d = s.data!;
   // “自动”只对设成“自动”的原文层生效；设成“开”的原文层画面上已有也照样显示（标签要说实话）
+  const allLayouts = (s.config?.effective?.render?.layouts ?? {}) as Record<string, SubLayout>;
+  const fbLayout = String(s.config?.effective?.render?.fallback_layout ?? "bilingual");
   const origModes = ((s.config?.effective?.render?.profiles ?? []) as Profile[]).filter((p) => p.enabled)
-    .flatMap((p) => p.layers.filter((l) => l.role === "original").map((l) => ({ name: p.name, show: l.show })));
+    .flatMap((p) => {
+      const lname = (p.follow_cue_layout && cue.layout) || p.type_layouts?.[cue.type] || p.default_layout;
+      if (lname === "off") return [];
+      const ly = allLayouts[lname] ?? allLayouts[fbLayout];
+      return (ly?.layers ?? []).filter((l) => l.role === "original").map((l) => ({ name: p.name, show: l.show }));
+    });
   const alwaysOn = origModes.filter((m) => m.show === "on").map((m) => m.name);
   const autoHides = origModes.some((m) => m.show === "auto");
   const onscreenLbl = (where: string) => !alwaysOn.length ? `${where}画面上已有，不显示`
@@ -766,6 +775,23 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
           <select className="inp" value={cue.type} onChange={(e) => patch({ type: e.target.value })}>
             {Object.entries(TYPE_LBL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
+          {(() => {
+            const layouts = (s.config?.effective?.render?.layouts ?? {}) as Record<string, unknown>;
+            const layoutNames = Object.keys(layouts);
+            const profs = (s.config?.effective?.render?.profiles ?? []) as Profile[];
+            const activeProf = profs.find((p) => p.enabled && p.format === "ass") ?? profs[0];
+            const mapped = activeProf?.type_layouts?.[cue.type];
+            const autoLbl = mapped === "off" ? "不输出" : (mapped || activeProf?.default_layout || "bilingual");
+            return (<>
+              <span className="lbl">版式</span>
+              <select className="inp" value={cue.layout ?? ""} title="决定这条字幕的图层顺序、样式、画面位置与对齐（在「输出 › 版式」里自定义；仅对开启“响应单条版式”的字幕文件生效）"
+                      onChange={(e) => patch({ layout: e.target.value || null }, e.target.value ? `已设为版式「${e.target.value}」` : "已恢复按类型自动匹配版式")}>
+                <option value="">自动（按类型：{autoLbl}）</option>
+                {cue.layout && !layouts[cue.layout] && <option value={cue.layout}>{cue.layout}（已删除）</option>}
+                {layoutNames.map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </>);
+          })()}
           <span className="lbl">画面位置</span>
           <div>
             <div className="aligngrid">
@@ -917,18 +943,26 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
                                   onClick={() => onPieces({ action: "swap", seg: i, with: i + 1 })}>↓</button>}
               </div>
               {multi && (() => {
-                // 这一段单独的类型 / 原文显示；不设就跟随整条（上面的“类型”“原文”）
+                // 这一段单独的类型 / 版式 / 原文显示；不设就跟随整条
                 const ty = cue.parts_type?.[i] ?? "";
                 const sh = cue.parts_show?.[i] ?? "";
+                const pl = cue.parts_layout?.[i] ?? "";
+                const layoutNames = Object.keys((s.config?.effective?.render?.layouts ?? {}) as Record<string, unknown>);
                 const autoOn = cue.show_orig ? (cue.show_orig === "on" ? "显示" : "不显示")
                   : (cue.parts_onscreen?.[i] ? onscreenLbl("") : "显示");
                 return (
-                  <div className="row piece-opts">
+                  <div className="row wrap piece-opts">
                     <span className="lbl">类型</span>
                     <select className="inp" value={ty} onChange={(e) => onPieces({ action: "type", seg: i, type: e.target.value || null })}>
                       <option value="">跟随整条（{TYPE_LBL[cue.type] ?? cue.type}）</option>
                       {["dialogue", "monologue", "narration", "song", "sfx"].map((k) => <option key={k} value={k}>{TYPE_LBL[k]}</option>)}
                       <option value="info">说明（拆成单独一条）</option>
+                    </select>
+                    <span className="lbl">版式</span>
+                    <select className="inp" value={pl} onChange={(e) => onPieces({ action: "layout", seg: i, layout: e.target.value || null })}>
+                      <option value="">跟随整条{cue.layout ? `（${cue.layout}）` : ""}</option>
+                      {pl && !layoutNames.includes(pl) && <option value={pl}>{pl}（已删除）</option>}
+                      {layoutNames.map((n) => <option key={n} value={n}>{n}</option>)}
                     </select>
                     <span className="lbl">原文</span>
                     <select className="inp" value={sh} onChange={(e) => onPieces({ action: "show", seg: i, show: (e.target.value || null) as "on" | "off" | null })}>
