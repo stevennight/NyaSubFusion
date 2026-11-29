@@ -104,9 +104,15 @@ def _vertical_opt(cue):
 
 
 def _align_opt(cue):
-    """手动指定的 ASS 九宫格停靠/对齐（1-3 底部左/中/右，7-9 顶部左/中/右；None 自动）。"""
+    """手动指定的九宫格停靠位置（1-9；None 自动）。"""
     v = cue.get("align")
     return int(v) if isinstance(v, int) and not isinstance(v, bool) and v in (1, 2, 3, 4, 5, 6, 7, 8, 9) else None
+
+
+def _text_align_opt(cue):
+    """独立的文字对齐（横排：start=左 / center=中 / end=右；竖排：start=顶 / center=中 / end=底；None=默认）。"""
+    v = cue.get("text_align")
+    return v if v in ("start", "center", "end") else None
 
 
 def _source_of(cue, ly, code):
@@ -128,7 +134,7 @@ def _info_item(cue, layers, cfg):
             return {"start": cue["start"], "end": cue["end"], "kind": "info", "layers": [(ly, code, [[(l, None)] for l in lines])],
                     "text": shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
                     "rect": cue.get("rect"), "sources": cue.get("sources", []), "cue": cue.get("id"), "pos": _pos(cue),
-                    "vertical": _vertical_opt(cue), "align": _align_opt(cue)}
+                    "vertical": _vertical_opt(cue), "align": _align_opt(cue), "text_align": _text_align_opt(cue)}
     return None
 
 
@@ -251,7 +257,7 @@ def _expand(cue, layers, profile, cfg, tok, seen):
         if lys:
             typ = (seg_type[groups[gi][0]] if seg_type and n_seg else None) or cue.get("type")  # 这一段单独设了类型就用它
             out.append({"start": round(t0, 3), "end": round(t0 + d, 3), "kind": "main", "type": typ, "cue": cue.get("id"), "pos": _pos(cue), "near": _near(cue),
-                        "vertical": _vertical_opt(cue), "align": _align_opt(cue), "layers": lys, "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False)})
+                        "vertical": _vertical_opt(cue), "align": _align_opt(cue), "text_align": _text_align_opt(cue), "layers": lys, "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False)})
         t0 += d
     return out
 

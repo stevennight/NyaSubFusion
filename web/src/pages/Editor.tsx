@@ -22,14 +22,17 @@ const FOLLOW_KEY = "nyasub.followPlay";
 const loadAuto = () => { try { return { on: true, sec: 3, ...JSON.parse(localStorage.getItem(AUTO_KEY) ?? "{}") }; } catch { return { on: true, sec: 3 }; } };
 
 const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
-// ASS 九宫格停靠角与对齐：[an, 按钮文字, 完整说明]
+// 画面九宫格停靠位置：[an, 按钮文字, 完整说明]（只管画面位置；块内文字对齐由 text_align 独立控制）
 const ALIGN_PRESETS: [number, string, string][] = [
-  [7, "↖ 左上", "左上角 · 左对齐"],
-  [8, "↑ 中上", "顶部 · 居中"],
-  [9, "↗ 右上", "右上角 · 右对齐"],
-  [1, "↙ 左下", "左下角 · 左对齐"],
-  [2, "↓ 中下", "底部 · 居中"],
-  [3, "↘ 右下", "右下角 · 右对齐"],
+  [7, "↖ 左上", "画面左上角"],
+  [8, "↑ 中上", "画面顶部正中"],
+  [9, "↗ 右上", "画面右上角"],
+  [4, "← 左中", "画面左侧居中"],
+  [5, "· 正中", "画面正中央"],
+  [6, "→ 右中", "画面右侧居中"],
+  [1, "↙ 左下", "画面左下角"],
+  [2, "↓ 中下", "画面底部正中"],
+  [3, "↘ 右下", "画面右下角"],
 ];
 
 // 审校页布局：视频占多少（视频和字幕列表分剩下的高度，扣掉播放控制条、时间轴之后）、要不要显示参考轨，记在本机。
@@ -564,10 +567,25 @@ export function EditorPage() {
               <span className="dim">位置：</span>
               {ALIGN_PRESETS.map(([an, short, tip]) => (
                 <button key={an} className="btn sm" disabled={batchBusy} title={`把选中的 ${multiSel.length} 条字幕全部放到${tip}`}
-                        onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: an, pos: null }), `已将 ${multiSel.length} 条设为${tip}`)}>{short}</button>
+                        onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: an, pos: null }), `已将 ${multiSel.length} 条放到${tip}`)}>{short}</button>
               ))}
-              <button className="btn sm" disabled={batchBusy} title="恢复选中字幕为自动位置与居中"
+              <button className="btn sm" disabled={batchBusy} title="恢复选中字幕为自动位置"
                       onClick={() => edit(() => api.batchEditCues(s.pid!, multiSel, { align: null, pos: null }), `已恢复 ${multiSel.length} 条为自动位置`)}>自动</button>
+              <select className="inp" style={{ width: "auto", padding: "2px 6px", fontSize: 12 }} value="" disabled={batchBusy}
+                      title="独立设置选中字幕的块内文字对齐（不影响画面位置）"
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (!v) return;
+                        const ta = v === "auto" ? null : v;
+                        const lbl = v === "auto" ? "默认对齐" : v === "start" ? "左对齐 / 竖排顶对齐" : v === "center" ? "居中对齐" : "右对齐 / 竖排底对齐";
+                        edit(() => api.batchEditCues(s.pid!, multiSel, { text_align: ta }), `已将 ${multiSel.length} 条设为${lbl}`);
+                      }}>
+                <option value="">文字对齐…</option>
+                <option value="auto">默认对齐</option>
+                <option value="start">左对齐（竖排：顶对齐）</option>
+                <option value="center">居中对齐</option>
+                <option value="end">右对齐（竖排：底对齐）</option>
+              </select>
               <span className="sp" />
               <button className="btn sm ghost" disabled={batchBusy} onClick={() => { setMultiSel([]); setBatchNoteOpen(false); }}>取消多选</button>
             </div>
@@ -759,19 +777,9 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
             <div className="row" style={{ marginTop: 4 }}>
               {cue.pos ? (
                 <>
-                  <span className="dim" style={{ fontSize: 11.5 }}>已拖动，对齐：</span>
-                  {([[1, "左"], [2, "中"], [3, "右"]] as [number, string][]).map(([col, lbl]) => {
-                    const curAn = cue.align ?? 2;
-                    const rowBase = curAn >= 7 ? 6 : curAn >= 4 ? 3 : 0;
-                    const nextAn = rowBase + col;
-                    const on = ((curAn - 1) % 3) + 1 === col;
-                    return (
-                      <button key={col} className={`btn sm${on ? " pri" : ""}`}
-                              onClick={() => patch({ align: nextAn }, `已改为${lbl}对齐`)}>{lbl}</button>
-                    );
-                  })}
+                  <span className="dim" style={{ fontSize: 11.5 }}>已手动拖动定位</span>
                   <span className="sp" />
-                  <button className="btn sm" onClick={() => patch({ pos: null, align: null }, "已恢复自动位置")}>自动</button>
+                  <button className="btn sm" onClick={() => patch({ pos: null, align: null }, "已恢复自动位置")}>恢复自动</button>
                 </>
               ) : cue.align ? (
                 <>
@@ -780,10 +788,29 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
                   <button className="btn sm" onClick={() => patch({ align: null, pos: null }, "已恢复自动位置")}>恢复自动</button>
                 </>
               ) : (
-                <span className="dim" style={{ fontSize: 11.5 }}>自动（点上方停靠角，或在视频上拖动）</span>
+                <span className="dim" style={{ fontSize: 11.5 }}>自动（点九宫格停靠，或在视频上拖动）</span>
               )}
             </div>
           </div>
+          {(() => {
+            const isInfo = ["info", "name", "title"].includes(cue.type);
+            const refRect = isInfo ? cue.rect : cue.near;
+            const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
+            const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
+            const cur = cue.text_align ?? "auto";
+            const opts: [string, string][] = isVert
+              ? [["auto", "默认"], ["start", "顶对齐"], ["center", "居中"], ["end", "底对齐"]]
+              : [["auto", "默认"], ["start", "左对齐"], ["center", "居中"], ["end", "右对齐"]];
+            return (<>
+              <span className="lbl">对齐方式</span>
+              <div className="seg" title={isVert ? "竖排多列的列内垂直对齐（不影响画面位置）" : "横排多行的文字对齐（不影响画面位置）"}>
+                {opts.map(([v, lbl]) => (
+                  <button key={v} className={cur === v ? "on" : ""}
+                          onClick={() => patch({ text_align: v === "auto" ? null : v }, `已设为${lbl}`)}>{lbl}</button>
+                ))}
+              </div>
+            </>);
+          })()}
           {!["info", "name", "title"].includes(cue.type) && (() => {
             // 原文要不要显示：默认画面上已经有这句硬字幕时不显示；审校时可以强制显示 / 不显示
             const onSegs = (cue.parts_onscreen ?? []).flatMap((on, i) => (on ? [i + 1] : []));

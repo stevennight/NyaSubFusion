@@ -277,10 +277,29 @@ def _vertical(it, size, px, py, aspect=16 / 9):
     return cols, len(cols) * size * _COL, max((len(c) for c in cols), default=0) * size * _ROW
 
 
-def _vchars(cols, bx0, by0, w, size):
-    """每个字的中心位置：[[x, y, 字]]，第一列在最右边；空字符串占位不输出，只留出列内间距。"""
-    return [[round(bx0 + w - size * _COL * (i + 0.5)), round(by0 + size * _ROW * (j + 0.5)), ch]
-            for i, col in enumerate(cols) for j, ch in enumerate(col) if ch]
+def _vchars(cols, bx0, by0, w, size, valign="start"):
+    """每个字的中心位置：[[x, y, 字]]，第一列在最右边；空字符串占位不输出，只留出列内间距。
+    valign：竖排多列的列内垂直对齐（start=顶对齐 / center=垂直居中 / end=底对齐）。"""
+    max_rows = max((len(c) for c in cols), default=0)
+    out = []
+    for i, col in enumerate(cols):
+        pad = max_rows - len(col)
+        y_off = 0.0 if valign == "start" else (pad * size * _ROW / 2.0 if valign == "center" else pad * size * _ROW)
+        cx = round(bx0 + w - size * _COL * (i + 0.5))
+        for j, ch in enumerate(col):
+            if ch:
+                out.append([cx, round(by0 + y_off + size * _ROW * (j + 0.5)), ch])
+    return out
+
+
+def _apply_text_align(an, x, y, bx0, w, text_align):
+    """保持字幕块水平范围 [bx0, bx0+w] 不变，套用独立的横排文字对齐（start=左 / center=中 / end=右）。"""
+    if text_align not in ("start", "center", "end"):
+        return an, round(x), round(y)
+    row_base = 6 if an >= 7 else (3 if an >= 4 else 0)
+    col = 1 if text_align == "start" else (2 if text_align == "center" else 3)
+    nx = bx0 if col == 1 else (bx0 + w / 2 if col == 2 else bx0 + w)
+    return row_base + col, round(nx), round(y)
 
 
 def _dock_pos(an, w, h, px, py, margin_h=46, margin_v=46):
@@ -390,30 +409,44 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 bx0, by0 = (px - w) / 2, 24
             if profile.avoid_hardsub:
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+            valign = it.get("text_align") or "start"
             placed.append({"kind": "info", "item": it, "an": 7, "x": round(bx0), "y": round(by0),
-                           "vbox": [round(bx0), round(by0), round(w), round(h)], "vchars": _vchars(cols, bx0, by0, w, size)})
-        elif it.get("pos"):  # 手动拖过：按锚点放在拖到的地方（默认底边中点 \an2）
-            an = it.get("align") or 2
-            placed.append({"kind": "info", "item": it, "an": an, "x": round(it["pos"][0] * px), "y": round(it["pos"][1] * py)})
-        elif it.get("align"):  # 手动指定了停靠角/对齐
+                           "vbox": [round(bx0), round(by0), round(w), round(h)], "vchars": _vchars(cols, bx0, by0, w, size, valign)})
+        elif it.get("pos"):  # 手动拖过：位置按 align 锚点（默认 2），文字对齐可独立覆盖
+            m = fonts.metrics(info_st.font)
+            w = max((m.width(l, info_st.size) for l in lines), default=0)
+            pos_an = it.get("align") or 2
+            ax, ay = it["pos"][0] * px, it["pos"][1] * py
+            bx0 = ax if pos_an % 3 == 1 else ax - w / 2 if pos_an % 3 == 2 else ax - w
+            an, x, y = _apply_text_align(pos_an, ax, ay, bx0, w, it.get("text_align"))
+            placed.append({"kind": "info", "item": it, "an": an, "x": x, "y": y})
+        elif it.get("align"):  # 手动指定了九宫格停靠位置，文字对齐可独立覆盖
             m = fonts.metrics(info_st.font)
             w = max((m.width(l, info_st.size) for l in lines), default=0)
             h = len(lines) * info_st.size * 1.25
             an = it["align"]
             x, y, bx0, by0 = _dock_pos(an, w, h, px, py, margin_v=margin_v)
+            an, x, y = _apply_text_align(an, x, y, bx0, w, it.get("text_align"))
             if profile.avoid_hardsub:
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
-            placed.append({"kind": "info", "item": it, "an": an, "x": round(x), "y": round(y)})
+            placed.append({"kind": "info", "item": it, "an": an, "x": x, "y": y})
         elif profile.info_mode == "near" and it.get("rect"):
             m = fonts.metrics(info_st.font)
             w = max(m.width(l, info_st.size) for l in lines)
             h = len(lines) * info_st.size * 1.25
             an, x, y, bx0, by0 = _info_spot(it, is_vertical(it["rect"], aspect), w, h, px, py, boxes)
+            an, x, y = _apply_text_align(an, x, y, bx0, w, it.get("text_align"))
             if profile.avoid_hardsub:
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
             placed.append({"kind": "info", "item": it, "an": an, "x": x, "y": y})
         else:
-            placed.append({"kind": "info", "item": it, "top": True})
+            if it.get("text_align"):
+                m = fonts.metrics(info_st.font)
+                w = max((m.width(l, info_st.size) for l in lines), default=0)
+                an, x, y = _apply_text_align(8, px / 2, margin_v, px / 2 - w / 2, w, it.get("text_align"))
+                placed.append({"kind": "info", "item": it, "an": an, "x": x, "y": y})
+            else:
+                placed.append({"kind": "info", "item": it, "top": True})
 
     # 跟着画面字的先放（位置定死在那块字旁边），底部的台词再按它们让开
     for it in sorted((i for i in items if i["kind"] == "main"), key=lambda i: (not i.get("near"), i["start"])):
@@ -439,39 +472,48 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 mv = avoid_margin(it, boxes, margin_v, px / 2 - w / 2, px / 2 + w / 2, h, py)
                 bx0, by0 = (px - w) / 2, max(8, py - mv - h)
             boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+            valign = it.get("text_align") or "start"
             placed.append({"kind": "main", "item": it, "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": False,
                            "style": style_name, "x": round(bx0), "y": round(by0),
-                           "vbox": [round(bx0), round(by0), round(w), round(h)], "vchars": _vchars(cols, bx0, by0, w, size)})
+                           "vbox": [round(bx0), round(by0), round(w), round(h)], "vchars": _vchars(cols, bx0, by0, w, size, valign)})
             continue
         w = max((r["width"] for r in rows), default=0) + 12
         h = sum(r["height"] for r in rows)
-        if it.get("pos"):  # 手动拖过：不再自动避让硬字幕；若同时指定了对齐锚点，沿用该锚点
-            an = it.get("align") or 2
-            x, y = round(it["pos"][0] * px), round(it["pos"][1] * py)
+        if it.get("pos"):  # 手动拖过：不再自动避让硬字幕；位置按 align 锚点，文字对齐可独立覆盖
+            pos_an = it.get("align") or 2
+            ax, ay = it["pos"][0] * px, it["pos"][1] * py
+            bx0 = ax if pos_an % 3 == 1 else ax - w / 2 if pos_an % 3 == 2 else ax - w
+            an, x, y = _apply_text_align(pos_an, ax, ay, bx0, w, it.get("text_align"))
             placed.append({"kind": "main", "item": it, "margin_v": py - y, "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             continue
-        if it.get("align"):  # 手动指定了停靠角/对齐（如左上角左对齐 \an7 放背景歌词）
+        if it.get("align"):  # 手动指定了九宫格停靠位置，文字对齐可独立覆盖
             an = it["align"]
             x, y, bx0, by0 = _dock_pos(an, w, h, px, py, margin_v=margin_v)
+            an, x, y = _apply_text_align(an, x, y, bx0, w, it.get("text_align"))
             placed.append({"kind": "main", "item": it, "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby,
-                           "an": an, "x": round(x), "y": round(y)})
+                           "an": an, "x": x, "y": y})
             boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
             continue
         if it.get("near"):  # 跟着画面上的某块字（几个人同时说话、各自的字打在各自旁边）：和说明一样贴着那块字放
             _, _, _, bx0, by0 = _info_spot(dict(it, rect=it["near"]), is_vertical(it["near"], aspect), w, h, px, py, boxes)
-            x, y = round(bx0 + w / 2), round(by0 + h)
-            placed.append({"kind": "main", "item": it, "margin_v": py - y, "rows": rows, "ruby": ruby, "x": x, "y": y})
+            an, x, y = _apply_text_align(2, bx0 + w / 2, by0 + h, bx0, w, it.get("text_align"))
+            placed.append({"kind": "main", "item": it, "margin_v": py - y, "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
             continue
         mv = avoid_margin(it, boxes, margin_v, px / 2 - w / 2, px / 2 + w / 2, h, py)
         if mv > margin_v:  # 要往上推：先看原高度左右挪一点能不能让开（挪得比推得少才挪）
             cx = slide_x(it, boxes, margin_v, w, h, px, py)
             if cx is not None and abs(cx - px / 2) < mv - margin_v:
+                an, x, y = _apply_text_align(2, cx, py - margin_v, cx - w / 2, w, it.get("text_align"))
                 placed.append({"kind": "main", "item": it, "margin_v": margin_v, "rows": rows, "ruby": ruby,
-                               "x": round(cx), "y": py - margin_v})
+                               "an": an, "x": x, "y": y})
                 boxes.append(_box(it["start"], it["end"], cx - w / 2, cx + w / 2, py - margin_v - h, py - margin_v))
                 continue
-        placed.append({"kind": "main", "item": it, "margin_v": mv, "rows": rows, "ruby": ruby})
+        if it.get("text_align") and it.get("text_align") != "center":
+            an, x, y = _apply_text_align(2, px / 2, py - mv, px / 2 - w / 2, w, it.get("text_align"))
+            placed.append({"kind": "main", "item": it, "margin_v": mv, "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
+        else:
+            placed.append({"kind": "main", "item": it, "margin_v": mv, "rows": rows, "ruby": ruby})
         # 放好的台词也占位置：同时显示的另一条字幕（两个人同时说、旁白和画面台词同时出现）放到它上面，不叠在一起
         boxes.append(_box(it["start"], it["end"], px / 2 - w / 2, px / 2 + w / 2, py - mv - h, py - mv))
     return px, py, used, placed

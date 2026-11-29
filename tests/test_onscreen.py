@@ -984,6 +984,32 @@ def test_vertical_info_slides_beside_sibling_and_centers_vertically():
     assert abs(box_mid - ref_mid) < 10
 
 
+def test_decoupled_position_and_text_align(tmp_path):
+    """画面停靠位置（align 1-9）与块内文字对齐（text_align）完全独立：
+    1. 横排停靠左上角（align=7）同时设居中对齐（text_align='center'）→ 仍在左上角，但 ASS 用 \\an8 居中；
+    2. 竖排多列（2 字 vs 4 字）支持顶对齐 / 垂直居中 / 底对齐。"""
+    cfg = config.Config()
+    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    # 1. 横排：左上角 + 居中对齐
+    c_h = {"id": "h1", "start": 1.0, "end": 4.0, "type": "song", "onscreen": False,
+           "align": 7, "text_align": "center",
+           "orig": {"lang": "ja", "text": "長い行\n短"}, "tr": {"zh-Hans": {"text": "比较长的一行歌词\n短行"}}, "sources": ["a1"]}
+    px, py, _, placed_h = ass.place(layout.build([c_h], prof, cfg, "ja"), prof, cfg.render.styles, 16 / 9, [])
+    ph = placed_h[0]
+    assert ph["an"] == 8 and ph["y"] == 46 and ph["x"] > 46 and ph["x"] < px / 3
+    # 2. 竖排多列：顶对齐 / 垂直居中 / 底对齐
+    ys = {}
+    for ta in ("start", "center", "end"):
+        c_v = {"id": f"v_{ta}", "start": 10.0, "end": 14.0, "type": "info", "onscreen": True,
+               "vertical": True, "align": 6, "text_align": ta,
+               "orig": {"lang": "ja", "text": "作詞\n北原白秋"}, "tr": {"zh-Hans": {"text": "作词\n北原白秋"}}, "sources": ["o1"]}
+        _, _, _, pv = ass.place(layout.build([c_v], prof, cfg, "ja"), prof, cfg.render.styles, 16 / 9, [])
+        # 右列第一个字“作”的 y 坐标
+        ys[ta] = next(y for _, y, ch in pv[0]["vchars"] if ch == "作")
+    assert ys["start"] < ys["center"] < ys["end"]
+    assert abs((ys["center"] - ys["start"]) - (ys["end"] - ys["center"])) <= 2
+
+
 def test_edited_translation_keeps_segments(sample):
     """只改了译文（把放错段的半句剪掉）：原文照没改过时一样整理（落在同一条字幕中间的“｜”合回去），
     和译文段数一样，照常分段——不会因为对不上整条变成一段、“｜”露在字里。"""

@@ -1272,7 +1272,7 @@ def create_app(token: str | None = None) -> FastAPI:
         """批量修改多条字幕的排版/属性（位置对齐、排布方向、类型等），算一步撤销。"""
         ids = list(body.get("ids") or [])
         raw = body.get("fields") or {}
-        allowed = {k: v for k, v in raw.items() if k in ("align", "pos", "vertical", "type", "show_orig", "review")}
+        allowed = {k: v for k, v in raw.items() if k in ("align", "text_align", "pos", "vertical", "type", "show_orig", "review")}
         if not ids or not allowed:
             raise HTTPException(400, "要给 ids 和 fields")
         _, proj = project_paths(pid)
