@@ -957,6 +957,33 @@ def test_align_corner_presets_and_ass_export(tmp_path):
     assert any(f"{{\\an9\\pos({px - 46},46)}}" in l and "夕立にざわめく" in l for l in evs)
 
 
+def test_vertical_info_slides_beside_sibling_and_centers_vertically():
+    """1. 并排的竖排说明（如作词/作曲两列都在右侧贴边）：第二条应沿同侧顺延排在第一条旁边同高度，不飞到画面顶部正中；
+    2. 超高大字竖排标题（如水都 新潟）：译文在原竖条高度内垂直居中。"""
+    cfg = config.Config()
+    prof = ProfileCfg(name="t", layers=[LayerCfg(role="translation")])
+    c1 = {"id": "q253", "start": 10.0, "end": 20.0, "type": "info", "onscreen": True,
+          "rect": [0.9461, 0.5986, 0.9789, 0.8389],
+          "orig": {"lang": "ja", "text": "作詞北原白秋"}, "tr": {"zh-Hans": {"text": "作词 北原白秋"}}, "sources": ["o1"]}
+    c2 = {"id": "q254", "start": 10.0, "end": 20.0, "type": "info", "onscreen": True,
+          "rect": [0.9273, 0.5986, 0.9586, 0.8389],
+          "orig": {"lang": "ja", "text": "作曲 町田嘉章"}, "tr": {"zh-Hans": {"text": "作曲 町田嘉章"}}, "sources": ["o2"]}
+    c3 = {"id": "q30", "start": 30.0, "end": 36.0, "type": "info", "onscreen": True,
+          "rect": [0.8797, 0.4069, 0.9898, 0.9986],
+          "orig": {"lang": "ja", "text": "水都 新潟"}, "tr": {"zh-Hans": {"text": "水都 新潟"}}, "sources": ["o3"]}
+    items = layout.build([c1, c2, c3], prof, cfg, "ja")
+    px, py, _, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, [])
+    by = {p["item"]["cue"]: p for p in placed}
+    b1, b2, b3 = by["q253"]["vbox"], by["q254"]["vbox"], by["q30"]["vbox"]
+    # 1. q254 顺延排在 q253 左侧同一高度，不叠在一起、也不飞到顶部 (y=24)
+    assert b2[1] == b1[1] and b2[1] > py * 0.5
+    assert b2[0] + b2[2] <= b1[0]
+    # 2. q30 垂直居中在 [0.4069, 0.9986] 范围内
+    ref_mid = (0.4069 + 0.9986) / 2 * py
+    box_mid = b3[1] + b3[3] / 2
+    assert abs(box_mid - ref_mid) < 10
+
+
 def test_edited_translation_keeps_segments(sample):
     """只改了译文（把放错段的半句剪掉）：原文照没改过时一样整理（落在同一条字幕中间的“｜”合回去），
     和译文段数一样，照常分段——不会因为对不上整条变成一段、“｜”露在字里。"""

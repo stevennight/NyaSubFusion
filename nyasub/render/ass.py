@@ -90,11 +90,37 @@ def _info_spot(it, vertical, w, h, px, py, boxes):
     竖排的：外侧（靠画面边）> 竖条下面 > 里侧（靠画面中间，多半是人）。"""
     x0, y0, x1, y1 = it["rect"]
     first = info_pos(it["rect"], vertical, px, py)
-    cands = [first]
     if vertical:
-        cands += [(8, int((x0 + x1) / 2 * px), int(y1 * py) + 10),
-                  (7, int(x1 * px) + 10, int(y0 * py)), (9, int(x0 * px) - 10, int(y0 * py))]
+        # 竖排译文比原竖条矮时，在原竖条高度范围内垂直居中（视觉更对齐）；一样高或更高时贴顶边
+        ref_y0, ref_h = y0 * py, (y1 - y0) * py
+        by = int(ref_y0 + max(0.0, (ref_h - h) / 2))
+        first = (first[0], first[1], by)
+        cands = [first, (8, int((x0 + x1) / 2 * px), int(y1 * py) + 10),
+                 (7, int(x1 * px) + 10, by), (9, int(x0 * px) - 10, by)]
+        # 同侧被同时间、同高度的另一条说明译文占住时（如并排的「作词 / 作曲」两列），沿该侧顺延排在它旁边，不飞到画面顶部正中
+        same_band = [b for b in boxes
+                     if min(it["end"], b["end"]) - max(it["start"], b["start"]) > 0.2
+                     and b["top"] < by + h and b["bottom"] > by]
+        left_slides, right_slides = [], []
+        lx = int(x0 * px) - 10
+        for _ in range(4):
+            hit = [b for b in same_band if b["x1"] > lx - w and b["x0"] < lx]
+            if not hit:
+                break
+            lx = int(min(b["x0"] for b in hit)) - 12
+            if lx - w >= 8:
+                left_slides.append((9, lx, by))
+        rx = int(x1 * px) + 10
+        for _ in range(4):
+            hit = [b for b in same_band if b["x0"] < rx + w and b["x1"] > rx]
+            if not hit:
+                break
+            rx = int(max(b["x1"] for b in hit)) + 12
+            if rx + w <= px - 8:
+                right_slides.append((7, rx, by))
+        cands += (left_slides + right_slides) if (x0 + x1) / 2 > 0.5 else (right_slides + left_slides)
     else:  # 另一侧：原文在下半就放到原文下面，反之放上面
+        cands = [first]
         an, x, _ = first
         flip = {1: 7, 2: 8, 3: 9, 7: 1, 8: 2, 9: 3}[an]
         cands.append((flip, x, int(y1 * py) + 10 if flip in (7, 8, 9) else int(y0 * py) - 10))
