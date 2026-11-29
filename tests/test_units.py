@@ -50,7 +50,7 @@ def test_config_layers(tmp_path, isolated_home):
     proj.write_text('[project]\nseries = "show"\n', encoding="utf-8")
     cfg, files = config.load(None, proj, {"llm": {"model": "cli-model"}})
     # 作品设置不参与合并：只是新建一集时复制过去的默认值（见 test_series_settings）
-    assert cfg.project.context == "" and cfg.asr.model == "small"   # 用户层
+    assert cfg.project.context == "作品说明" and cfg.asr.model == "small"   # 用户层
     assert cfg.llm.model == "cli-model"        # 命令行最高
     assert files[-1] == "命令行" and not any("series" in f for f in files)
     assert cfg.pick("asr.model", "project.series") == {"asr.model": "small", "project.series": "show"}
