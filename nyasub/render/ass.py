@@ -18,8 +18,12 @@ def ts(t):
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+_PUA = re.compile(r"[\uE000-\uF8FF]+")
+
+
 def esc(text):
-    return (text or "").replace("{", "｛").replace("}", "｝").replace("\r", "").replace("\\N", "\n").replace("\n", "\\N")
+    clean = _PUA.sub("", text or "")
+    return clean.replace("{", "｛").replace("}", "｝").replace("\r", "").replace("\\N", "\n").replace("\n", "\\N")
 
 
 def color(hex_rgb, alpha=0):
@@ -410,11 +414,13 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
         if p.get("vchars"):  # 竖排：一个字一个事件，各自定位（各家播放器显示得都一样）
             st_name = profile.info_style if p["kind"] == "info" else p.get("style") or it["layers"][0][0].style
             layer_no = 1 if p["kind"] == "info" else 0
-            out += [f"Dialogue: {layer_no},{ts(it['start'])},{ts(it['end'])},{st_name},,0,0,0,,{{\\an5\\pos({x},{y})}}{esc(ch)}"
-                    for x, y, ch in p["vchars"]]
+            out += [f"Dialogue: {layer_no},{ts(it['start'])},{ts(it['end'])},{st_name},,0,0,0,,{{\\an5\\pos({x},{y})}}{c}"
+                    for x, y, ch in p["vchars"] if (c := esc(ch))]
             continue
         if p["kind"] == "info":
             text = esc("\n".join(plain(l) for l in it["layers"][0][2]))
+            if not text:
+                continue
             tag = "{\\an8}" if p.get("top") else f"{{\\an{p['an']}\\pos({p['x']},{p['y']})}}"
             out.append(f"Dialogue: 1,{ts(it['start'])},{ts(it['end'])},{profile.info_style},,0,0,0,,{tag}{text}")
             continue
@@ -425,7 +431,10 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
         parts = []
         for k, (ly, _, lines) in enumerate(it["layers"]):
             seg = esc("\n".join(plain(l) for l in lines))
-            parts.append(seg if k == 0 else f"{{\\r{ly.style}}}{seg}")
+            if seg:
+                parts.append(seg if not parts else f"{{\\r{ly.style}}}{seg}")
+        if not parts:
+            continue
         body = "\\N".join(parts)
         if p.get("x") is not None:
             body = f"{{\\an2\\pos({p['x']},{p['y']})}}" + body

@@ -1852,6 +1852,27 @@ def create_app(token: str | None = None) -> FastAPI:
             save_json(cache, data)
         return data
 
+    @app.get("/api/projects/{pid}/media/arib-glyphs.ttf")
+    def arib_glyphs_font(pid: str):
+        """把 4K ARIB-TTML 字幕流里内嵌的 SVG 外字打包成 TrueType 字体，供前端 @font-face 原样渲染私有区外字。"""
+        from ..sources import subtitle
+
+        _, proj = project_paths(pid)
+        bins = sorted(proj.root.glob("media/arib_ttml_*.bin"))
+        if not bins:
+            return Response(status_code=204)
+        cache = proj.media("arib_glyphs.ttf")
+        newest = max(b.stat().st_mtime for b in bins)
+        if not cache.exists() or cache.stat().st_mtime < newest:
+            glyphs = {}
+            for b in bins:
+                glyphs.update(subtitle.extract_arib_ttml_glyphs(b))
+            ttf = subtitle.build_arib_gaiji_ttf(glyphs)
+            if not ttf:
+                return Response(status_code=204)
+            cache.write_bytes(ttf)
+        return Response(cache.read_bytes(), media_type="font/ttf", headers={"Cache-Control": "no-cache"})
+
     @app.get("/api/projects/{pid}/crops/{name}")
     def crop(pid: str, name: str):
         _, proj = project_paths(pid)

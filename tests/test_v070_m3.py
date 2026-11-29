@@ -91,3 +91,81 @@ def test_arib_ttml_recovers_broadcast_furigana_hints(tmp_path):
     assert len(cues) == 1
     assert cues[0]["text"] == "宇宙の果て"
     assert cues[0].get("ruby_hints") == [{"src": "宇宙", "reading": "そら"}]
+
+
+def test_arib_ttml_svg_gaiji_mapping_and_ttf(tmp_path):
+    """4K ARIB-TTML 内嵌的 SVG 外字：已知字形哈希自动映射到标准 Unicode，未知外字保留供前端 TTF 渲染。"""
+    import io
+    from fontTools.ttLib import TTFont
+    from nyasub.sources.subtitle import (
+        _ARIB_SVG_UNICODE,
+        build_arib_gaiji_ttf,
+        extract_arib_ttml_glyphs,
+        load_arib_ttml,
+    )
+
+    known_d = "M100,100 L900,100 L500,900 z"
+    unknown_d = "M100,200 C150,400 350,400 400,200 L400,800 z"  # 含三次贝塞尔曲线
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg"><defs><font>
+      <font-face units-per-em="1024" ascent="974" descent="50" />
+      <glyph unicode="&#xe02d;" horiz-adv-x="1024" d="{known_d}" />
+      <glyph unicode="&#xe099;" horiz-adv-x="1024" d="{unknown_d}" />
+    </font></defs></svg>"""
+    ttml = """<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling" xml:lang="ja">
+  <head><styling><style xml:id="b" tts:fontSize="100px"/></styling>
+  <layout><region xml:id="r" tts:origin="100px 800px" tts:extent="800px 120px"/></layout></head>
+  <body><div begin="00:00:01.000" end="00:00:05.000">
+    <p region="r"><span style="b">&#xe02d;歌&#xe099;</span></p>
+  </div></body>
+</tt>"""
+    bin_path = tmp_path / "arib_ttml_2.bin"
+    bin_path.write_bytes((svg + ttml).encode("utf-8"))
+
+    glyphs = extract_arib_ttml_glyphs(bin_path)
+    assert set(glyphs) == {0xE02D, 0xE099}
+
+    # 临时注册 known_d 的哈希，验证已知外字转标准 Unicode、未知外字保留 PUA
+    h_known = glyphs[0xE02D]["hash"]
+    _ARIB_SVG_UNICODE[h_known] = "〽"
+    try:
+        cues = load_arib_ttml(str(bin_path))
+        assert len(cues) == 1
+        assert cues[0]["text"] == "〽歌\ue099"
+    finally:
+        _ARIB_SVG_UNICODE.pop(h_known, None)
+
+    # 生成的 TrueType 字体应合法并包含全部 SVG 外字码位
+    ttf = build_arib_gaiji_ttf(glyphs)
+    assert len(ttf) > 200
+    font = TTFont(io.BytesIO(ttf))
+    cmap = font.getBestCmap()
+    assert 0xE02D in cmap and 0xE099 in cmap
+
+
+def test_export_strips_unmapped_pua(tmp_path):
+    """未映射的私有区外字在导出 ASS / SRT 时自动清理，不留豆腐块，纯外字空条目不写出。"""
+    from nyasub.core.config import Config, LayerCfg, ProfileCfg
+    from nyasub.render import ass, layout, srt
+
+    cfg = Config()
+    prof = ProfileCfg(name="t", layers=[LayerCfg(role="original")])
+    cues = [
+        {"id": "q1", "start": 1.0, "end": 3.0, "type": "dialogue", "onscreen": False,
+         "orig": {"lang": "ja", "text": "〽歌\ue099テスト"}, "tr": {}, "sources": ["c1"]},
+        {"id": "q2", "start": 4.0, "end": 6.0, "type": "dialogue", "onscreen": False,
+         "orig": {"lang": "ja", "text": "\ue099"}, "tr": {}, "sources": ["c2"]},
+    ]
+    items = layout.build(cues, prof, cfg, "ja")
+    ass_path = tmp_path / "out.ass"
+    srt_path = tmp_path / "out.srt"
+    ass.write(ass_path, items, prof, cfg.render.styles, 16 / 9, [])
+    srt.write(srt_path, items)
+
+    ass_txt = ass_path.read_text(encoding="utf-8-sig")
+    srt_txt = srt_path.read_text(encoding="utf-8-sig")
+    assert "\ue099" not in ass_txt and "〽歌テスト" in ass_txt
+    assert "\ue099" not in srt_txt and "〽歌テスト" in srt_txt
+    # 纯 PUA 条目 q2 不应生成空 Dialogue / 空 SRT 块
+    assert len([l for l in ass_txt.splitlines() if l.startswith("Dialogue:")]) == 1
+    assert srt_txt.strip().startswith("1\n") and "\n2\n" not in srt_txt

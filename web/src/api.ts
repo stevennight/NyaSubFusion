@@ -136,6 +136,7 @@ export const api = {
   hlsUrl: (pid: string) => q(`/api/projects/${pid}/media/hls/index.m3u8`),
   cropUrl: (pid: string, crop: string) => q(`/api/projects/${pid}/${crop}`),
   frameUrl: (pid: string, t: number, h = 360) => q(`/api/projects/${pid}/media/frame?t=${t}&h=${h}`),
+  aribGlyphsFontUrl: (pid: string, v = 0) => q(`/api/projects/${pid}/media/arib-glyphs.ttf?v=${v}`),
 };
 
 /** 订阅项目事件（步骤进度、日志），断线自动重连。返回取消函数。 */

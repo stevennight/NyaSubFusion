@@ -1,4 +1,6 @@
-"""外挂字幕读取：srt / ass / vtt，以及从 ARIB 转出的 ass。统一成 [{start,end,text}]。"""
+"""外挂字幕读取：srt / ass / vtt，以及从 ARIB / ARIB-TTML 转出的字幕。统一成 [{start,end,text}]。"""
+import hashlib
+import io
 import os
 import re
 import statistics
@@ -124,7 +126,113 @@ def _load(path):
 
 
 _TTML_DOC = re.compile(rb"<\?xml[^>]*\?>\s*(<tt[\s>].*?</tt>)", re.S)
-_NS = {"tt": "http://www.w3.org/ns/ttml", "tts": "http://www.w3.org/ns/ttml#styling"}
+_SVG_DOC = re.compile(rb"<svg[\s>].*?</svg>", re.S)
+_PUA_RE = re.compile(r"[\uE000-\uF8FF]+")
+_NS = {"tt": "http://www.w3.org/ns/ttml", "tts": "http://www.w3.org/ns/ttml#styling", "svg": "http://www.w3.org/2000/svg"}
+
+# 日本 4K 广播（ARIB-TTML，如 NHK Global Media Service）内嵌 SVG 外字路径哈希 → 标准 Unicode。
+# 命中的外字在解析时直接转为标准字符（界面、大模型、导出 ASS/SRT 全部可用）；未命中的保留私有区码位供前端用内嵌 SVG 字体原样渲染。
+_ARIB_SVG_UNICODE = {
+    "195a934e2fba": "〽",   # U+303D 庵点（民谣 / 三味线 / 童谣演唱记号）
+    "ff3b619a6a71": "📱",   # U+1F4F1 手机图标（手机操作音 / 来电）
+    "42021ab25c62": "樋",   # U+6A0B 樋（如「神名樋山」异体字）
+}
+
+
+def strip_pua(text):
+    """去掉未映射的私有区字符（U+E000–U+F8FF），避免导出到 ASS/SRT 后在普通播放器里显示成豆腐块。"""
+    return _PUA_RE.sub("", text or "")
+
+
+def _svg_path_hash(d):
+    return hashlib.sha1(re.sub(r"\s+", " ", (d or "").strip()).encode("utf-8")).hexdigest()[:12]
+
+
+def extract_arib_ttml_glyphs(raw_or_path):
+    """从 ARIB-TTML 数据流中提取内嵌的 SVG 外字定义：{codepoint: {d, upm, ascent, descent, adv, hash}}。"""
+    import xml.etree.ElementTree as ET
+
+    raw = raw_or_path if isinstance(raw_or_path, (bytes, bytearray)) else open(raw_or_path, "rb").read()
+    glyphs = {}
+    ns_svg = f"{{{_NS['svg']}}}"
+    for m in _SVG_DOC.finditer(raw):
+        try:
+            root = ET.fromstring(m.group(0))
+        except ET.ParseError:
+            continue
+        ff = next(root.iter(f"{ns_svg}font-face"), None)
+        if ff is None:
+            ff = next(root.iter("font-face"), None)
+        try:
+            upm = int(round(float(ff.get("units-per-em", "1024")))) if ff is not None else 1024
+            asc = int(round(float(ff.get("ascent", str(int(upm * 0.9)))))) if ff is not None else int(upm * 0.9)
+            desc = int(round(float(ff.get("descent", str(max(0, upm - asc)))))) if ff is not None else max(0, upm - asc)
+        except ValueError:
+            upm, asc, desc = 1024, 920, 104
+        upm = max(1, upm)
+        nodes = list(root.iter(f"{ns_svg}glyph")) or list(root.iter("glyph"))
+        for g in nodes:
+            u, d = g.get("unicode") or "", (g.get("d") or "").strip()
+            if len(u) != 1 or not d:
+                continue
+            cp = ord(u)
+            if cp in glyphs:
+                continue
+            try:
+                adv = int(round(float(g.get("horiz-adv-x", str(upm)))))
+            except ValueError:
+                adv = upm
+            glyphs[cp] = {"d": d, "upm": upm, "ascent": asc, "descent": desc, "adv": adv, "hash": _svg_path_hash(d)}
+    return glyphs
+
+
+def build_arib_gaiji_ttf(glyphs, family="NyaSubAribGaiji"):
+    """把 ARIB-TTML 提取出的 SVG 外字打包成极小的 TrueType 字体（字节流），供前端通过 @font-face 原样渲染。"""
+    if not glyphs:
+        return b""
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.cu2quPen import Cu2QuPen
+    from fontTools.pens.transformPen import TransformPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.svgLib.path import parse_path
+
+    upm = 1024
+    fb = FontBuilder(upm, isTTF=True)
+    cmap = {}
+    glyf = {".notdef": TTGlyphPen(None).glyph()}
+    metrics = {".notdef": (upm, 0)}
+    ascent, descent = 920, 104
+    for cp in sorted(glyphs):
+        g = glyphs[cp]
+        scale = upm / max(1, g.get("upm", upm))
+        tt_pen = TTGlyphPen(None)
+        pen = Cu2QuPen(tt_pen, max_err=1.0, reverse_direction=False)
+        if abs(scale - 1.0) > 1e-6:
+            pen = TransformPen(pen, (scale, 0, 0, scale, 0, 0))
+        try:
+            parse_path(g["d"], pen)
+            built = tt_pen.glyph()
+        except Exception:
+            continue
+        name = f"uni{cp:04X}"
+        cmap[cp] = name
+        glyf[name] = built
+        metrics[name] = (max(1, int(round(g.get("adv", upm) * scale))), 0)
+        ascent = max(ascent, int(round(g.get("ascent", 920) * scale)))
+        descent = max(descent, int(round(abs(g.get("descent", 104)) * scale)))
+    if not cmap:
+        return b""
+    fb.setupGlyphOrder([".notdef"] + [cmap[cp] for cp in sorted(cmap)])
+    fb.setupCharacterMap(cmap)
+    fb.setupGlyf(glyf)
+    fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=ascent, descent=-descent)
+    fb.setupNameTable({"familyName": family, "styleName": "Regular"})
+    fb.setupOS2(sTypoAscender=ascent, sTypoDescender=-descent, usWinAscent=ascent, usWinDescent=descent)
+    fb.setupPost()
+    buf = io.BytesIO()
+    fb.save(buf)
+    return buf.getvalue()
 
 
 def _ttml_time(s):
@@ -191,6 +299,8 @@ def load_arib_ttml(path, ruby_ratio=0.7):
     import xml.etree.ElementTree as ET
 
     raw = open(path, "rb").read()
+    glyphs = extract_arib_ttml_glyphs(raw)
+    svg_map = {cp: _ARIB_SVG_UNICODE[g["hash"]] for cp, g in glyphs.items() if g["hash"] in _ARIB_SVG_UNICODE}
     cues = []
     for m in _TTML_DOC.finditer(raw):
         try:
@@ -225,9 +335,15 @@ def load_arib_ttml(path, ruby_ratio=0.7):
                     keys = (sp.get("style") or "").split()
                     size = max((sizes.get(k, 0) for k in keys), default=0)
                     color = next((colors[k] for k in reversed(keys) if colors.get(k)), None)
-                    spans.append((size, "".join(sp.itertext()), color))
+                    txt = "".join(sp.itertext())
+                    if svg_map:
+                        txt = txt.translate(svg_map)
+                    spans.append((size, txt, color))
                 if not spans:
-                    spans = [(0, "".join(p.itertext()), None)]
+                    txt = "".join(p.itertext())
+                    if svg_map:
+                        txt = txt.translate(svg_map)
+                    spans = [(0, txt, None)]
                 paras.append((regions.get(p.get("region"), (0, 0)), widths.get(p.get("region")), spans))
             # 振假名是小一号的字，常单独占一个段落：按整条字幕的正文字号过滤，同时回收为官方读音提示
             body = max((s for _, _, spans in paras for s, _, _ in spans), default=0)

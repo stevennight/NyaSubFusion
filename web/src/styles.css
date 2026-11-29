@@ -4,8 +4,8 @@
   --acc: #ff7aa8; --acc2: #b49cff; --ok: #5fd39a; --warn: #ffc35a; --bad: #ff6b6b;
   --c-sub: #7cc4ff; --c-ocr: #ffb35c; --c-asr: #9be38a; --c-fuse: #b49cff; --c-tr: #ff7aa8;
   --r: 8px;
-  --ui: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
-  --ja: "Yu Gothic UI", "Yu Gothic", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --ui: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "NyaSubAribGaiji", sans-serif;
+  --ja: "Yu Gothic UI", "Yu Gothic", "Hiragino Sans", "Noto Sans JP", "NyaSubAribGaiji", sans-serif;
   color-scheme: dark;
 }
 * { box-sizing: border-box }

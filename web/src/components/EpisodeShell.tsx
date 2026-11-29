@@ -26,6 +26,19 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
     if (!s.pid) return;
     api.template(s.pid).then(setTemplate).catch(() => setTemplate(null));
   }, [s.pid, s.version]);
+  // 4K 日本广播（ARIB-TTML）内嵌的 SVG 外字：通过 @font-face 只覆盖私有区 U+E000-F8FF，有外字时原样渲染
+  useEffect(() => {
+    if (!s.pid) return;
+    const url = api.aribGlyphsFontUrl(s.pid, s.version);
+    let el = document.getElementById("arib-gaiji-font") as HTMLStyleElement | null;
+    if (!el) {
+      el = document.createElement("style");
+      el.id = "arib-gaiji-font";
+      document.head.appendChild(el);
+    }
+    el.textContent = `@font-face { font-family: "NyaSubAribGaiji"; src: url("${url}") format("truetype"); unicode-range: U+E000-F8FF; }`;
+    return () => { el?.remove(); };
+  }, [s.pid, s.version]);
   const applyTemplate = useCallback(async (keys: string[][], to: "episode" | "template") => {
     if (!s.pid) return;
     try {
