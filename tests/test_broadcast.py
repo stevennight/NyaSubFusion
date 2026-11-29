@@ -243,7 +243,7 @@ def test_summary_checks_broadcast_in_background(sample, monkeypatch):
 
     (sample.parent / "sample.srt").unlink()
     probe = media.probe
-    monkeypatch.setattr(media, "probe", lambda p: {**probe(p), "subtitles": [], "data_streams": [5]})
+    monkeypatch.setattr(media, "probe", lambda p, **_kw: {**probe(p), "subtitles": [], "data_streams": [5]})
     monkeypatch.setattr(media, "peek_data_stream", lambda path, idx, test: time.sleep(0.3) or test(b"<tt xmlns='http://www.w3.org/ns/ttml'>"))
     with TestClient(create_app()) as c:
         pid = c.post("/api/projects", json={"path": str(sample)}).json()["id"]
