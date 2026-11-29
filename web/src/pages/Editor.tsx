@@ -393,24 +393,40 @@ export function EditorPage() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.closest?.("input,textarea,select")) return;
+      if (document.querySelector(".modal")) return;
       if (e.defaultPrevented) return;  // 画面上点选了一条字幕时，方向键是微调位置
-      if (e.code === "Space") { e.preventDefault(); player.current?.toggle(); }
+      const mod = e.ctrlKey || e.metaKey;
+      // Alt/Option + 空格：即使光标在输入框里也能播放/暂停
+      if (e.code === "Space" && e.altKey && !mod && !e.shiftKey) {
+        e.preventDefault();
+        player.current?.toggle();
+        return;
+      }
+      if ((e.target as HTMLElement)?.closest?.("input,textarea,select")) {
+        // Esc（非输入法选词中）：退出输入框焦点，方便立刻用空格/方向键等快捷键
+        if (e.key === "Escape" && !e.isComposing) {
+          e.preventDefault();
+          (e.target as HTMLElement).blur();
+        }
+        return;
+      }
+      if (e.code === "Space" && !mod && !e.altKey) { e.preventDefault(); player.current?.toggle(); }
       // ↑↓ 上下条（不滚列表），←→ 后退 / 前进 2 秒（Shift 10 秒）
-      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.ctrlKey && !e.altKey) { e.preventDefault(); step(e.key === "ArrowUp" ? -1 : 1); }
-      if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.ctrlKey && !e.altKey) {
+      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !mod && !e.altKey) { e.preventDefault(); step(e.key === "ArrowUp" ? -1 : 1); }
+      if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !mod && !e.altKey) {
         e.preventDefault();
         const to = timeRef.current + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 2);
         player.current?.seek(Math.max(0, duration ? Math.min(duration, to) : to));
       }
-      if ((e.key === "m" || e.key === "M") && !e.ctrlKey && !e.altKey) toggleFlag();
+      if ((e.key === "m" || e.key === "M") && !mod && !e.altKey) toggleFlag();
       if (e.key === "[") shiftRate(-1);
       if (e.key === "]") shiftRate(1);
-      if (e.key === "Delete" && !e.ctrlKey && !e.altKey && !e.shiftKey) { e.preventDefault(); deleteSel(); }
+      // Delete 或 Cmd/Ctrl+Backspace 删除选中的字幕（避免误触单键 Backspace）
+      if (((e.key === "Delete" && !mod) || (e.key === "Backspace" && mod)) && !e.altKey && !e.shiftKey) { e.preventDefault(); deleteSel(); }
       if (e.key === "j" || e.key === "J") step(-1);
       if (e.key === "k" || e.key === "K") step(1);
-      if (e.ctrlKey && (e.key === "z" || e.key === "Z") && !e.shiftKey) { e.preventDefault(); undo(); }
-      if (e.ctrlKey && (e.key === "y" || e.key === "Y" || ((e.key === "z" || e.key === "Z") && e.shiftKey))) { e.preventDefault(); redo(); }
+      if (mod && !e.altKey && (e.key === "z" || e.key === "Z") && !e.shiftKey) { e.preventDefault(); undo(); }
+      if (mod && !e.altKey && (e.key === "y" || e.key === "Y" || ((e.key === "z" || e.key === "Z") && e.shiftKey))) { e.preventDefault(); redo(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -547,7 +563,7 @@ export function EditorPage() {
           <button className="btn sm" title="撤销（Ctrl+Z）" disabled={!d.history?.undo} onClick={undo}>↶ 撤销</button>
           <button className="btn sm" title="重做（Ctrl+Y）" disabled={!d.history?.redo} onClick={redo}>↷ 重做</button>
           {addingCount > 0 && <span className="chip acc">⏳ 新建翻译中 ({addingCount})…</span>}
-          <span className="dim">↑↓ / J K 上下条 · Shift/Ctrl 多选 · 空格播放 · M 标记 · Delete 删除</span>
+          <span className="dim">↑↓ / J K 上下条 · Shift/Ctrl 多选 · 空格(框内 Alt+空格)播放 · M 标记 · Delete/⌘⌫ 删除 · Esc 失焦</span>
         </div>
         {multiSel.length > 1 && (
           <>
@@ -1073,7 +1089,7 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
                 onMouseEnter={() => prev && onHint(prev.id)} onMouseLeave={() => onHint(null)}>↑ 与上一条 #{index} 合并</button>
         <button className="btn" disabled={busy || !next} title={next ? mergeTip(cue, next) : "下面没有字幕"} onClick={onMergeDown}
                 onMouseEnter={() => next && onHint(next.id)} onMouseLeave={() => onHint(null)}>↓ 与下一条 #{index + 2} 合并</button>
-        <button className="btn ghost" disabled={busy} title="删掉这一条（快捷键 Delete，Ctrl+Z 可撤销）" onClick={() => patch({ delete: true }, "已删除（Ctrl+Z 可撤销）")}>删除</button>
+        <button className="btn ghost" disabled={busy} title="删掉这一条（快捷键 Delete 或 Cmd/Ctrl+Backspace，Cmd/Ctrl+Z 可撤销）" onClick={() => patch({ delete: true }, "已删除（Ctrl/Cmd+Z 可撤销）")}>删除</button>
       </div>
 
       {pop && (
