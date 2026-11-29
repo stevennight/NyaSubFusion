@@ -1010,6 +1010,24 @@ def test_drop_misread_keeps_more_complete_caption_and_crop_expands_for_big_singl
     assert crop.shape[0] >= 300
 
 
+def test_fuse_does_not_hard_drop_short_qa_or_place_name_card():
+    """短句（< 6 字）不做部分包含硬去重：
+    1) 一问一答（「（取材者）全部？」vs 画面台词「全部」）放行交给 organize 大模型；
+    2) 旁白顺口提到地名时，屏幕上的独立地名卡（「新潟港」）不被硬删。"""
+    subs = [
+        {"id": "c391", "start": 3085.5, "end": 3087.5, "text": "（取材者）全部？"},
+        {"id": "c91", "start": 718.0, "end": 724.0, "text": "日本海に面し、信濃川が注ぐ新潟港。"},
+    ]
+    ocr = [
+        _ocr("o1429", 3086.3, 3087.0, "全部"),
+        _ocr("o488", 718.5, 724.4, "新潟港", rect=(0.70, 0.20, 0.88, 0.30)),
+    ]
+    out = fuse(subs, ocr, [], FUSION, lang.get("ja"), 3600)
+    kept = {it["id"] for it in out["items"]}
+    assert "o1429" in kept and not ocr[0].get("dup_of")
+    assert "o488" in kept and not ocr[1].get("dup_of")
+
+
 def test_decoupled_position_and_text_align(tmp_path):
     """画面停靠位置（align 1-9）与块内文字对齐（text_align）完全独立：
     1. 横排停靠左上角（align=7）同时设居中对齐（text_align='center'）→ 仍在左上角，但 ASS 用 \\an8 居中；

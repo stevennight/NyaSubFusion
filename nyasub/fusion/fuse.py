@@ -373,8 +373,18 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         near = [c for c in hit if overlap(e["start"], e["end"], c["start"], c["end"]) >= 0.3]
         best = max((sim(e["text"], c["text"]) for c in near), default=0)
         said = "\n".join(c["text"] for c in near)
-        if near and (best >= dup_th or sim(e["text"], said) >= dup_th) and _mostly_said(
-                e["text"], said, strict=not _bottom_center(e)):
+        # 硬去重边界：
+        # - 长句（>= 6 字）：按 _mostly_said 判断整句重复（省掉大量一字不差的重复台词）；
+        # - 短句（< 6 字，如一问一答「（取材者）全部？」vs「全部」、角落地名/人名卡「新潟港」「ラナさん」）：
+        #   必须与某条字幕整条几乎完全一致且问号一致才硬去重，否则放行交给 organize 大模型按语义判断。
+        if len(norm(e["text"])) >= 6:
+            is_dup = bool(near and (best >= dup_th or sim(e["text"], said) >= dup_th)
+                          and _mostly_said(e["text"], said, strict=not _bottom_center(e)))
+        else:
+            q_e = "?" in e["text"] or "？" in e["text"]
+            is_dup = any(full_sim(e["text"], c["text"]) >= dup_th and ("?" in c["text"] or "？" in c["text"]) == q_e
+                         for c in near)
+        if is_dup:
             e["dup_of"] = [c["id"] for c in hit]
             continue
         a_hit, a_text = _concat(asr, e["start"], e["end"])
