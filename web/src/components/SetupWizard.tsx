@@ -7,6 +7,18 @@ import { SeriesPicker } from "./SeriesPicker";
 
 export interface SetupOpts { preset: string; source: string; targets: string[]; series: string; context: string; synopsis: string }
 
+/** 从视频文件名清洗出默认独立作品名（去掉扩展名与常见集数/分辨率后缀）。 */
+export function defaultSeriesName(name: string): string {
+  const base = (name || "").replace(/\.[^.]+$/, "").trim();
+  const cleaned = base
+    .replace(/[\[\(（【][^\]\)）】]*(?:1080p|2160p|720p|4k|x264|x265|hevc|web-?dl|bdrip|raw|aac|flac)[^\]\)）】]*[\]\)）】]/gi, " ")
+    .replace(/(?:^|[\s._\-])(?:s\d{1,2}e\d{1,3}|ep?\s*\d{1,3}|第\s*\d{1,3}\s*[集话話回]|#\d{1,3})(?:$|[\s._\-].*)$/i, "")
+    .replace(/[\\/:*?"<>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || base.replace(/[\\/:*?"<>|]/g, " ").trim() || "未命名作品";
+}
+
 /** 新建一集要选的：作品、节目说明、语言、预设。series：从作品页“加一集”进来时已经选好。
  *  返回两块界面：left（作品、节目说明、语言）、right（预设），和选好的值。 */
 export function useSetup(series = "", batch = false) {
@@ -21,7 +33,7 @@ export function useSetup(series = "", batch = false) {
   const each = batch ? "每一集" : "这一集";
 
   const left = (<>
-    <h3>作品</h3>
+    <h3>作品 <span className="dim" style={{ fontWeight: 400, fontSize: 12 }}>单集电影/特番直接建同名独立作品即可</span></h3>
     <SeriesPicker value={o.series} onChange={(v) => set({ series: v })} onPicked={setPicked} />
     {follow && <div className="dim" style={{ fontSize: 12, marginTop: 6 }}>「{picked!.name}」有默认设置：{each}会复制一份作品的设置（语言、识别、输出都用它）。之后{each}和作品各自独立，在{each}的「处理」「输出」里改不影响作品。节目说明不填就用作品的，本集简介单独填写。</div>}
     <textarea className="inp" rows={3} style={{ marginTop: 8 }} placeholder="节目说明（会告诉大模型，例如：北海道渔村纪录片，大量老渔民方言采访）"
@@ -56,13 +68,13 @@ export function useSetup(series = "", batch = false) {
       <div className="dim" style={{ fontSize: 12, marginTop: 8 }}>选的预设就是{each}的模板：设置写在项目的 project.toml 里，之后可以在「处理」「输出」里随时改，也能随时恢复成模板的值。</div>
     </div>
   );
-  const ok = follow || o.targets.length > 0;
+  const ok = !!o.series.trim() && (follow || o.targets.length > 0);
   return { opts: { ...o, series: o.series.trim() }, left, right, ok };
 }
 
 export function SetupWizard({ summary, onDone, onCancel, series = "" }: { summary: ProjectSummary; onDone: () => void; onCancel: () => void; series?: string }) {
   const s = useStore();
-  const st = useSetup(series);
+  const st = useSetup(series || defaultSeriesName(summary.name));
   const [busy, setBusy] = useState(false);
 
   const p = summary.probe ?? {};

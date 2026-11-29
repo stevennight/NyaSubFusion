@@ -20,13 +20,15 @@ class FatalLLMError(RuntimeError):
 
 
 class LLM:
-    def __init__(self, cfg, vision=False, cache_dir=None, effort="", purpose=""):
+    def __init__(self, cfg, vision=False, cache_dir=None, effort="", purpose="", no_cache=False):
         """effort：思考程度（请求里的 reasoning_effort，比如 low / medium / high），空 = 不设、用接口默认。
-        purpose：用哪个接口（translate / organize / vision / listen），空 = 按 vision 选翻译或视觉复核的接口。"""
+        purpose：用哪个接口（translate / organize / vision / listen），空 = 按 vision 选翻译或视觉复核的接口。
+        no_cache：为 True 时不读取已有缓存（仍记录用量，用于审校页主动重译）。"""
         c = cfg.llm
         self.c = c
         self.effort = (effort or "").strip()
         self.purpose = purpose or ("vision" if vision else "translate")
+        self.no_cache = bool(no_cache)
         ep = cfg.endpoint(self.purpose)
         self.kind = ep.get("kind") or "openai"
         self.provider = ep.get("name") or ""
@@ -64,7 +66,7 @@ class LLM:
                       **({"audio": hashlib.sha1(Path(audio[0]).read_bytes()).hexdigest()} if audio else {})})
         cache = self.cache_dir / f"{key}.json" if self.cache_dir else None
         self.usage = None
-        if cache and cache_valid(cache):
+        if not self.no_cache and cache and cache_valid(cache):
             usage_mod.record(
                 self.proj_dir, purpose=self.purpose, kind=self.kind, provider=self.provider,
                 model=self.model, usage=None, cached=True, images=len(images or []), audio=1 if audio else 0,

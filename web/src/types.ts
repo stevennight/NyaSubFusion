@@ -195,6 +195,31 @@ export interface Term {
 export interface Glossary { series: string; context: string; summary: string; path: string; episode: string; terms: Term[] }
 export interface Reading { lang: string; src: string; reading: string; proper?: boolean }
 
+export interface SongLine { orig: string; t?: number; tr?: Record<string, string> }
+export interface SongItem {
+  id?: string; title: string; artist?: string; role?: string; source?: string;
+  lines: SongLine[];
+}
+export interface SongCandidate {
+  title: string; artist: string; album: string; duration: number;
+  has_lrc: boolean; line_count: number; preview: string[];
+  lines: SongLine[]; source: string;
+}
+export interface SongLookupResult {
+  stage: "lrclib_exact" | "lrclib_canonical" | "lrclib_fulltext" | "empty";
+  canonical: { title: string; artist: string; source: string };
+  searched_queries: string[];
+  candidates: SongCandidate[];
+}
+export interface SongIdentifyResult {
+  matched_library_song: SongItem | null;
+  matched_count: number;
+  total: number;
+  score: number;
+  identified: { title: string; artist: string; role: string } | null;
+  lookup: SongLookupResult | null;
+}
+
 export type ProviderKind = "openai" | "agy" | "codex";
 export interface Provider {
   name: string; kind?: ProviderKind; base_url: string; command?: string;

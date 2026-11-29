@@ -715,12 +715,52 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post("/api/projects/{pid}/setup")
     def setup_project(pid: str, body: dict = Body(...)):
-        """新建向导：{"preset", "source", "targets", "series", "context", "synopsis"} → 写 project.toml。"""
+        """新建向导：{"preset", "source", "targets", "series", "context", "synopsis"} → 写 project.toml。
+        一切项目必属作品：若未显式传入 series，自动用视频文件名建同名独立作品。"""
         from .. import presets
 
+        p, _ = project_paths(pid)
+        series_name = str(body.get("series") or "").strip() or Path(p["video"]).stem
         cfg = presets.build(body.get("preset") or "custom", body.get("source") or "auto", body.get("targets"),
-                            body.get("series") or "", body.get("context") or "", body.get("synopsis") or "")
+                            series_name, body.get("context") or "", body.get("synopsis") or "")
         return put_config(pid, {"project": cfg})
+
+    @app.post("/api/projects/{pid}/adopt_series")
+    def adopt_series(pid: str, body: dict = Body(default={})):
+        """将历史遗留的无所属作品项目一键迁入同名（或指定名）独立作品，无损迁移节目说明与术语表。"""
+        from ..core import glossary as gl_mod
+
+        p, proj = project_paths(pid)
+        name = str(body.get("series") or "").strip() or Path(p["video"]).stem
+        if any(c in name for c in '\\/:*?"<>|'):
+            raise HTTPException(400, "作品名不能有 \\ / : * ? \" < > |")
+        pf = proj / "project.toml"
+        raw = config_mod.read_toml(pf) if pf.exists() else {}
+        old_ctx = str((raw.get("project") or {}).get("context") or "").strip()
+        raw.setdefault("project", {})["series"] = name
+        if pf.exists():
+            config_mod.write_backup(pf, "before-adopt-series")
+        put_config(pid, {"project": raw})
+
+        # 迁移原有节目说明到作品级 series.toml（仅当作品说明为空时）
+        if old_ctx:
+            sraw = config_mod.read_series(name)
+            if not str((sraw.get("project") or {}).get("context") or "").strip():
+                sraw.setdefault("project", {})["context"] = old_ctx
+                _write_series(name, sraw)
+
+        # 迁移原有单集术语表到作品级 glossary.json（不覆盖作品已有条目）
+        ep_gl = proj / "glossary.json"
+        if ep_gl.exists():
+            ep_terms = gl_mod.load_series_terms(ep_gl)
+            if ep_terms:
+                sf = config_mod.series_dir(name) / "glossary.json"
+                s_terms = gl_mod.load_series_terms(sf)
+                known = {t.get("src") for t in s_terms if t.get("src")}
+                merged = list(s_terms) + [t for t in ep_terms if t.get("src") and t.get("src") not in known]
+                save_json(sf, {"version": gl_mod.SCHEMA_VERSION, "terms": merged})
+
+        return {"pid": pid, "series": name}
 
     @app.get("/api/projects/{pid}")
     def get_project(pid: str):
@@ -1002,9 +1042,76 @@ def create_app(token: str | None = None) -> FastAPI:
     def put_series_songs(name: str, body: dict = Body(...)):
         from ..core import songs as songs_mod
 
-        items = [s for s in (body.get("songs") or []) if isinstance(s, dict) and (s.get("title") or "").strip()]
+        items = [c for s in (body.get("songs") or []) if (c := songs_mod.normalize_song(s))]
         songs_mod.save_songs(config_mod.series_dir(name), items)
         return {"series": name, "songs": items}
+
+    @app.post("/api/series/{name}/songs/upsert")
+    def upsert_series_song(name: str, body: dict = Body(...)):
+        """新增或更新单首歌曲到作品歌曲库（自动保留相同原文行的既有译文）。"""
+        from ..core import songs as songs_mod
+
+        song_in = body.get("song") if isinstance(body.get("song"), dict) else body
+        try:
+            saved = songs_mod.upsert_song(config_mod.series_dir(name), song_in)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"series": name, "song": saved, "songs": songs_mod.load_songs(config_mod.series_dir(name))}
+
+    @app.post("/api/songs/lookup")
+    def lookup_songs(body: dict = Body(default={})):
+        """统一查词原语（阶段 1~3，支持 custom_query 二次全文搜）：返回候选列表供用户点选，不落盘。"""
+        from ..llm import research
+
+        title = str(body.get("title") or "").strip()
+        artist = str(body.get("artist") or "").strip()
+        series = str(body.get("series") or "").strip()
+        provider = str(body.get("provider") or "").strip()
+        custom_query = str(body.get("custom_query") or "").strip()
+        if not title and not custom_query:
+            raise HTTPException(400, "请输入歌名或搜索关键词")
+        cfg, _ = config_mod.load(None)
+        return research.lookup_song_candidates(
+            title=title, artist=artist, series=series, cfg=cfg, provider=provider, custom_query=custom_query,
+        )
+
+    @app.post("/api/songs/fallback")
+    def fallback_song(body: dict = Body(...)):
+        """阶段 4 兜底（由用户显式触发）：
+        - mode == "online"：联网查官方歌词原文（带所属作品消歧）；
+        - mode == "structure"：将用户粘贴的任意文本结构化为标准歌曲草稿。"""
+        from ..llm import research
+
+        mode = str(body.get("mode") or "").strip()
+        title = str(body.get("title") or "").strip()
+        artist = str(body.get("artist") or "").strip()
+        series = str(body.get("series") or "").strip()
+        provider = str(body.get("provider") or "").strip()
+        tgt_code = lang.canonical(str(body.get("lang") or "zh-Hans"))
+        cfg, _ = config_mod.load(None)
+
+        if mode == "online":
+            if not title:
+                raise HTTPException(400, "联网查词需要先填写歌名")
+            draft = research.fetch_lyrics_online_draft(
+                title=title, artist=artist, series=series, cfg=cfg, provider=provider,
+            )
+            if not draft:
+                raise HTTPException(404, "未查到官方歌词（请确认所选接口支持联网，或改用粘贴文本结构化）")
+            return {"song": draft}
+        if mode == "structure":
+            raw_text = str(body.get("raw_text") or "")
+            use_llm = bool(body.get("use_llm", True))
+            if not raw_text.strip():
+                raise HTTPException(400, "请先粘贴歌词文本")
+            draft = research.structure_lyrics_text(
+                raw_text=raw_text, title=title, artist=artist, tgt_code=tgt_code,
+                cfg=cfg, provider=provider, use_llm=use_llm,
+            )
+            if not draft.get("lines"):
+                raise HTTPException(400, "未能从粘贴文本中解析出有效歌词行")
+            return {"song": draft}
+        raise HTTPException(400, "mode 只能是 online 或 structure")
 
     @app.post("/api/series/{name}/research")
     def research_series(name: str, body: dict = Body(default={})):
@@ -1784,6 +1891,139 @@ def create_app(token: str | None = None) -> FastAPI:
             raise HTTPException(500, "大模型没有返回有效译文，请重试")
         EditStore(run.proj).set_each(updates)
         return {**_edit_result(pid), "updated": len(updates)}
+
+    @app.post("/api/projects/{pid}/cues/identify_song")
+    def identify_selected_song(pid: str, body: dict = Body(default={})):
+        """审校页多选字幕辨曲/查库：先匹配作品歌曲库；未命中则切选中区间原声辨曲 + 阶段 1~3 查词。
+        仅返回识别结果与候选列表供用户确认，绝不自动盲改字幕。"""
+        from ..core import songs as songs_mod
+        from ..llm import research
+
+        ids = list(body.get("ids") or [])
+        if not ids:
+            raise HTTPException(400, "要先选中字幕")
+        run = make_run(pid)
+        run.load_state()
+        cues, _, _, _ = run.render_context()
+        want = set(ids)
+        block = [c for c in cues if c["id"] in want]
+        if not block:
+            raise HTTPException(404, "未找到选中的字幕")
+
+        series_name = run.cfg.project.series or ""
+        sdir = config_mod.series_dir(series_name) if series_name else None
+        lib_songs = songs_mod.load_songs(sdir)
+        matched_song, mapping, score = songs_mod.match_song_library(block, lib_songs)
+        if matched_song and mapping:
+            return {
+                "matched_library_song": matched_song,
+                "matched_count": len(mapping),
+                "total": len(block),
+                "score": round(score, 1),
+                "identified": None,
+                "lookup": None,
+            }
+
+        orig_wav_rel = (run.results.get("audio") or {}).get("wav")
+        orig_wav = (run.proj / orig_wav_rel) if orig_wav_rel else None
+        ident = songs_mod.identify_song_from_audio(
+            orig_wav, block[0]["start"], block[-1]["end"], block, run.cfg, cache_dir=run.proj / "llm_cache",
+        )
+        lookup = None
+        if ident and ident.get("title"):
+            lookup = research.lookup_song_candidates(
+                title=ident["title"], artist=ident.get("artist", ""), series=series_name,
+                cfg=run.cfg, cache_dir=run.proj / "llm_cache",
+            )
+        return {
+            "matched_library_song": None,
+            "matched_count": 0,
+            "total": len(block),
+            "score": 0.0,
+            "identified": ident,
+            "lookup": lookup,
+        }
+
+    @app.post("/api/projects/{pid}/cues/align_song")
+    def align_selected_song(pid: str, body: dict = Body(...)):
+        """审校页多选「对齐歌曲」闭环：
+        1. 若勾选入库且有所属作品，先 upsert 到作品歌曲库；
+        2. 标为 type=song、替换官方标准原文、二次声学卡拍或 LRC 时间校准、填入已有锁译文；
+        3. 若勾选补译且有未锁译文，调用整批重译补齐并沉淀回作品歌曲库；
+        4. 通过 EditStore.set_each 一次性写入，算一步撤销（Ctrl+Z 可整步回滚）。"""
+        from ..core import songs as songs_mod
+        from ..llm.translate import retranslate_batch as do_batch
+
+        ids = list(body.get("ids") or [])
+        song_in = body.get("song")
+        if not ids or not isinstance(song_in, dict):
+            raise HTTPException(400, "需要选中字幕并提供确认好的歌曲")
+        translate_missing = bool(body.get("translate_missing", True))
+        save_to_library = bool(body.get("save_to_library", True))
+
+        run = make_run(pid)
+        run.load_state()
+        cues, _, _, _ = run.render_context()
+        series_name = run.cfg.project.series or ""
+        sdir = config_mod.series_dir(series_name) if series_name else None
+
+        try:
+            song = songs_mod.upsert_song(sdir, song_in) if (save_to_library and sdir) else songs_mod.normalize_song(song_in)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        if not song:
+            raise HTTPException(400, "无效的歌曲数据（缺少歌名或歌词）")
+
+        targets = [lang.canonical(t) for t in run.cfg.project.targets]
+        primary_tgt = targets[0] if targets else "zh-Hans"
+        orig_wav_rel = (run.results.get("audio") or {}).get("wav")
+        orig_wav = (run.proj / orig_wav_rel) if orig_wav_rel else None
+        vocals_wav = run.proj.media("vocals.wav") if run.proj.media("vocals.wav").exists() else None
+
+        res = songs_mod.align_selected_cues_with_song(
+            cues, ids, song, run.cfg, orig_wav=orig_wav, vocals_wav=vocals_wav, tgt_code=primary_tgt,
+        )
+        updates = res["updates"]
+        need_tr = res["need_translate_ids"]
+        translated_count = 0
+        saved_tr_count = 0
+
+        if translate_missing and need_tr and run.cfg.llm_mode() == "api":
+            tr_stage = run.results.get("translate") or {}
+            gl_file = load_json(run.proj / "glossary.json")
+            terms = (gl_file or tr_stage.get("glossary") or {}).get("terms", [])
+            ep_summary = tr_stage.get("summary") or ""
+            song_hint = f"本段为歌曲《{song['title']}》（{song.get('artist') or '未知歌手'}），请按歌词风格准确优美翻译，保持韵律与连贯。"
+            work_cues = res["work_cues"]
+            by_id = {c["id"]: c for c in res["aligned_cues"]}
+            for tgt in targets:
+                got = do_batch(
+                    run.cfg, run.proj / "llm_cache", work_cues, need_tr, run.src, tgt, terms,
+                    summary=ep_summary, instruction=song_hint,
+                )
+                for cid, tr_text in got.items():
+                    upd = updates.setdefault(cid, {"type": "song"})
+                    upd.setdefault("tr", {})[tgt] = tr_text
+                    if cid in by_id:
+                        by_id[cid].setdefault("tr", {})[tgt] = {"text": tr_text}
+                    if tgt == primary_tgt:
+                        translated_count += 1
+            if save_to_library and sdir:
+                for tgt in targets:
+                    saved_tr_count += songs_mod.save_translated_songs(res["aligned_cues"], sdir, tgt)
+
+        if updates:
+            EditStore(run.proj).set_each(updates)
+        return {
+            **_edit_result(pid),
+            "song": song,
+            "matched": res["matched"],
+            "total": res["total"],
+            "locked": res["locked"],
+            "translated": translated_count,
+            "saved_to_library": bool(save_to_library and sdir),
+            "saved_translations": saved_tr_count,
+        }
 
     @app.post("/api/projects/{pid}/export")
     def export(pid: str, body: dict = Body(default={})):

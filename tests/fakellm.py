@@ -17,6 +17,9 @@ def respond(system, user):
     if "术语整理" in system:
         return {"summary": "测试概要", "terms": [{"src": "深浦町", "reading": "ふかうらまち", "tr": "深浦町", "type": "地名"}]}
     if '"items": [{"id"' in system:
+        if "## 待重译字幕" in user:
+            body = user.split("## 待重译字幕")[-1].split("## 后文")[0]
+            return {"items": [{"id": i, "tr": "重译:" + t.replace(" / ", "\n")} for i, _, t in _ITEM.findall(body)]}
         return {"items": [{"id": i, "tr": "EN:" + t} for i, t in _EXTRA.findall(user)]}
     if '"items": [{"ids"' in system:  # 翻译
         body = user.split("## 本段字幕")[-1] if "## 本段字幕" in user else user.split("## 这一组")[-1].split("## 后文")[0]

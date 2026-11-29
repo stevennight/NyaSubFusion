@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { Modal } from "../components/Modal";
+import { SongLookupModal } from "../components/SongLookupModal";
 import { SaveChip, useDoc, useDraft, useRemote, type SaveState } from "../doc";
 import { useStore } from "../store";
 import type { Cfg, Glossary, Provider, Reading, Term } from "../types";
@@ -151,6 +152,9 @@ function ResearchBar({ episode, seriesName, pid, defaultQuery, onApply }: {
   const [writeCtx, setWriteCtx] = useState(true);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] } | null>(null);
+  const [songModal, setSongModal] = useState<{ title: string; artist?: string; role?: string } | null>(null);
+  const [savedSongs, setSavedSongs] = useState<string[]>([]);
+  const [savingSong, setSavingSong] = useState(false);
 
   useEffect(() => { setQuery(defaultQuery); }, [defaultQuery]);
   useEffect(() => {
@@ -210,8 +214,23 @@ function ResearchBar({ episode, seriesName, pid, defaultQuery, onApply }: {
         <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--bd)" }}>
           <div className="hint" style={{ marginBottom: 4 }}>
             来源：{draft.sources.join("、") || "无"} · 术语 {draft.terms.length} 条
-            {draft.songs?.length ? ` · 识别到歌曲：${draft.songs.map((x) => `《${x.title}》`).join("、")}` : ""}
           </div>
+          {draft.songs?.length > 0 && (
+            <div className="row wrap" style={{ gap: 6, marginBottom: 6 }}>
+              <span className="hint">识别到歌曲：</span>
+              {draft.songs.map((sg, idx) => {
+                const done = savedSongs.includes(sg.title);
+                return (
+                  <button key={`${sg.title}-${idx}`} className={`btn sm${done ? "" : " pri"}`}
+                          disabled={!seriesName}
+                          title={seriesName ? "打开统一搜歌弹窗，核对候选后一键加入作品歌曲库" : "需归属作品后才能加入歌曲库"}
+                          onClick={() => setSongModal(sg)}>
+                    {done ? `✓ 已入库《${sg.title}》` : `🎵 《${sg.title}》${sg.artist ? ` · ${sg.artist}` : ""} 搜词入库…`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {draft.context && <div className="muted" style={{ marginBottom: 6, whiteSpace: "pre-wrap" }}>{draft.context.slice(0, 400)}</div>}
           <div className="row wrap" style={{ gap: 10 }}>
             <label className="row" style={{ gap: 6, cursor: "pointer" }}>
@@ -224,6 +243,32 @@ function ResearchBar({ episode, seriesName, pid, defaultQuery, onApply }: {
             </button>
           </div>
         </div>
+      )}
+      {songModal && seriesName && (
+        <SongLookupModal
+          heading={`搜词并加入作品「${seriesName}」歌曲库`}
+          seriesName={seriesName}
+          initialTitle={songModal.title}
+          initialArtist={songModal.artist ?? ""}
+          initialRole={songModal.role ?? "OP"}
+          autoSearch
+          confirmLabel="保存到作品歌曲库"
+          busyConfirm={savingSong}
+          onClose={() => setSongModal(null)}
+          onConfirm={async (song) => {
+            setSavingSong(true);
+            try {
+              const r = await api.upsertSeriesSong(seriesName, song);
+              setSavedSongs((cur) => [...cur, songModal.title]);
+              setSongModal(null);
+              s.toast(`已将《${r.song.title}》（${r.song.lines.length} 句）加入作品歌曲库`);
+            } catch (e) {
+              s.setError((e as Error).message);
+            } finally {
+              setSavingSong(false);
+            }
+          }}
+        />
       )}
     </div>
   );

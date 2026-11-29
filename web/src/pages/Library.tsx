@@ -92,11 +92,15 @@ export function LibraryPage({ onOpened, onSeries, onQueue }: { onOpened: () => v
           </div>
         );
       })}
-      {(loose.length > 0 || groups.length === 0) && (
+      {loose.length > 0 && (
         <div className="series-card">
-          <div className="sh plain"><b>未归入作品</b><span className="chip">{loose.length} 个</span><span className="sp" /><span className="dim">每个项目独立设置、独立术语表</span></div>
-          {loose.map((p) => <EpRow key={p.id} p={p} current={s.pid === p.id} onOpen={() => ov.open(p.video)} onChanged={load} />)}
-          {loose.length === 0 && <div className="eprow empty dim">还没有项目。打开一个视频就会出现在这里。</div>}
+          <div className="sh plain"><b>历史未归入作品</b><span className="chip">{loose.length} 个</span><span className="sp" /><span className="dim">建议转为独立作品以启用歌曲库与统一资料管理</span></div>
+          {loose.map((p) => <EpRow key={p.id} p={p} current={s.pid === p.id} onOpen={() => ov.open(p.video)} onChanged={load} showAdopt />)}
+        </div>
+      )}
+      {groups.length === 0 && loose.length === 0 && (
+        <div className="series-card">
+          <div className="eprow empty dim">还没有项目。把视频拖进上方区域或点右上角「新建项目」即可开始。</div>
         </div>
       )}
       </div>
@@ -105,7 +109,7 @@ export function LibraryPage({ onOpened, onSeries, onQueue }: { onOpened: () => v
   );
 }
 
-function EpRow({ p, current, onOpen, onChanged }: { p: ProjectEntry; current: boolean; onOpen: () => void; onChanged: () => void }) {
+function EpRow({ p, current, onOpen, onChanged, showAdopt = false }: { p: ProjectEntry; current: boolean; onOpen: () => void; onChanged: () => void; showAdopt?: boolean }) {
   const s = useStore();
   const langs = p.configured
     ? `${p.source && p.source !== "auto" ? langName(p.source, s.langs) : "自动判断"} → ${(p.targets ?? []).map((t) => langName(t, s.langs)).join("、") || "—"}`
@@ -122,6 +126,12 @@ function EpRow({ p, current, onOpen, onChanged }: { p: ProjectEntry; current: bo
       <span className="dim">{langs}</span>
       <span className={`chip ${cls}`} title={fail ? briefError(p.failed?.error) : p.outputs?.join("\n")}>{lbl}</span>
       <span className="row" style={{ gap: 4 }} onClick={(e) => e.stopPropagation()}>
+        {showAdopt && (
+          <button className="btn sm" title="将该单集无损迁入同名独立作品（保留原有节目说明与术语表）" onClick={async () => {
+            try { const r = await api.adoptSeries(p.id); s.toast(`已转为独立作品「${r.series}」`); onChanged(); }
+            catch (e) { s.setError((e as Error).message); }
+          }}>转为独立作品</button>
+        )}
         <button className="btn sm ghost" title="在资源管理器里打开所在文件夹" onClick={() => api.reveal(p.id).catch((e) => s.setError(e.message))}>文件夹</button>
         <button className="btn sm ghost" title="只从列表里去掉，不删除任何文件" onClick={async () => { await api.forget(p.id); onChanged(); }}>移除</button>
       </span>

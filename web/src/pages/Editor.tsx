@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
+import { Modal } from "../components/Modal";
+import { SongLookupPanel } from "../components/SongLookupModal";
 import { TimeJump } from "../components/TimeJump";
 import { Player, type PlayerHandle } from "../components/Player";
 import { DROP } from "../components/SubtitleOverlay";
 import { Timeline } from "../components/Timeline";
 import { usePeaks, usePreview } from "../hooks";
 import { useStore } from "../store";
-import type { Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, Word } from "../types";
+import type { Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, Word } from "../types";
 import { FLAG_LBL, fmt, fmtHms, langName, SRC_LBL, TYPE_LBL } from "../util";
 
 type Filter = "all" | "todo" | "flag" | "asr" | "ocr";
@@ -153,6 +155,7 @@ export function EditorPage() {
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchNoteOpen, setBatchNoteOpen] = useState(false);
   const [batchNote, setBatchNote] = useState("");
+  const [songAlignOpen, setSongAlignOpen] = useState(false);
   const [addingCount, setAddingCount] = useState(0);        // 正在通过时间轴新建/翻译中的条数（展示加载提示）
   const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
@@ -564,6 +567,11 @@ export function EditorPage() {
                       onClick={() => setBatchNoteOpen((v) => !v)}>
                 {batchBusy ? `⏳ 整批重译中 (${multiSel.length} 条)…` : "✨ 整批重译"}
               </button>
+              <button className="btn sm" disabled={batchBusy}
+                      title="把选中的多条作为歌曲对齐：查作品歌曲库 / 听音辨曲 / 四阶段搜官方词 → 替换标准原文 → 声学/LRC卡拍 → 补译并沉淀回作品歌曲库（Ctrl+Z 可撤销）"
+                      onClick={() => setSongAlignOpen(true)}>
+                🎵 对齐歌曲
+              </button>
               <span className="dim">位置：</span>
               {ALIGN_PRESETS.map(([an, short, tip]) => (
                 <button key={an} className="btn sm" disabled={batchBusy} title={`把选中的 ${multiSel.length} 条字幕全部放到${tip}`}
@@ -611,6 +619,23 @@ export function EditorPage() {
                   {batchBusy && <span className="dim" style={{ fontSize: 12 }}>正在请求大模型并同步注音，通常需要 5–15 秒…</span>}
                 </div>
               </div>
+            )}
+            {songAlignOpen && s.pid && (
+              <AlignSongModal
+                pid={s.pid}
+                ids={multiSel}
+                seriesName={String(s.config?.effective?.project?.series ?? "")}
+                onClose={() => setSongAlignOpen(false)}
+                onAligned={async (r) => {
+                  await s.applyEdit(r);
+                  setSongAlignOpen(false);
+                  const parts = [`已对齐《${r.song.title}》${r.matched}/${r.total} 句`];
+                  if (r.locked) parts.push(`复用锁译 ${r.locked} 句`);
+                  if (r.translated) parts.push(`新译 ${r.translated} 句`);
+                  if (r.saved_to_library) parts.push("已沉淀至作品歌曲库");
+                  s.toast(`${parts.join(" · ")}（Ctrl+Z 可整步撤销）`);
+                }}
+              />
             )}
           </>
         )}
@@ -1062,5 +1087,135 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
         </div>
       )}
     </>
+  );
+}
+
+function AlignSongModal({ pid, ids, seriesName, onClose, onAligned }: {
+  pid: string;
+  ids: string[];
+  seriesName: string;
+  onClose: () => void;
+  onAligned: (r: EditResult & { song: SongItem; matched: number; total: number; locked: number; translated: number; saved_to_library: boolean; saved_translations: number }) => void | Promise<void>;
+}) {
+  const s = useStore();
+  const [libSongs, setLibSongs] = useState<SongItem[]>([]);
+  const [identifying, setIdentifying] = useState(false);
+  const [identRes, setIdentRes] = useState<SongIdentifyResult | null>(null);
+  const [aligning, setAligning] = useState(false);
+  const [translateMissing, setTranslateMissing] = useState(true);
+  const [saveToLibrary, setSaveToLibrary] = useState(true);
+  const [panelKey, setPanelKey] = useState(0);
+
+  useEffect(() => {
+    if (!seriesName) return;
+    api.seriesSongs(seriesName).then((r) => setLibSongs(r.songs ?? [])).catch(() => {});
+  }, [seriesName]);
+
+  const runIdentify = async () => {
+    setIdentifying(true);
+    try {
+      const r = await api.identifySong(pid, ids);
+      setIdentRes(r);
+      setPanelKey((k) => k + 1);
+      if (r.matched_library_song) {
+        s.toast(`匹配到作品歌曲库《${r.matched_library_song.title}》（${r.matched_count}/${r.total} 句），可直接一键对齐`);
+      } else if (r.identified?.title) {
+        s.toast(`听音辨认结果：《${r.identified.title}》，请从下方候选确认或重搜`);
+      } else {
+        s.toast("未能从音频自动辨认出歌名，请在下方直接输入歌名查找或粘贴歌词");
+      }
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setIdentifying(false);
+    }
+  };
+
+  const applySong = async (song: SongItem) => {
+    setAligning(true);
+    try {
+      const r = await api.alignSong(pid, {
+        ids,
+        song,
+        translate_missing: translateMissing,
+        save_to_library: saveToLibrary,
+      });
+      await onAligned(r);
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setAligning(false);
+    }
+  };
+
+  return (
+    <Modal onClose={onClose} width={860}>
+      <div className="row" style={{ marginBottom: 10 }}>
+        <h3 style={{ margin: 0 }}>🎵 作为歌曲对齐（已选 {ids.length} 条）</h3>
+        <span className="sp" />
+        <button className="btn sm pri" disabled={identifying || aligning} onClick={() => void runIdentify()}>
+          {identifying ? "🎧 辨曲查找中…" : "🎧 自动匹配作品库 / 听音辨曲"}
+        </button>
+        <button className="btn sm ghost" disabled={aligning} onClick={onClose}>关闭</button>
+      </div>
+
+      <div className="row wrap" style={{ gap: 12, marginBottom: 10 }}>
+        <label className="row" style={{ gap: 5, cursor: "pointer" }}>
+          <input type="checkbox" checked={translateMissing} onChange={(e) => setTranslateMissing(e.target.checked)} />
+          <span className="hint">缺失译文的句子自动补译（已有锁译文直接复用）</span>
+        </label>
+        {seriesName && (
+          <label className="row" style={{ gap: 5, cursor: "pointer" }}>
+            <input type="checkbox" checked={saveToLibrary} onChange={(e) => setSaveToLibrary(e.target.checked)} />
+            <span className="hint">同步沉淀原文与译文到作品「{seriesName}」歌曲库</span>
+          </label>
+        )}
+      </div>
+
+      {identRes?.matched_library_song && (
+        <div className="card" style={{ marginBottom: 10, borderColor: "var(--acc)" }}>
+          <div className="row wrap" style={{ gap: 8 }}>
+            <span className="chip acc">作品歌曲库命中</span>
+            <b>《{identRes.matched_library_song.title}》</b>
+            <span className="dim">{identRes.matched_library_song.artist || "未知歌手"}</span>
+            <span className="hint">预计匹配 {identRes.matched_count}/{identRes.total} 句</span>
+            <span className="sp" />
+            <button className="btn sm pri" disabled={aligning} onClick={() => void applySong(identRes.matched_library_song!)}>
+              {aligning ? "对齐中…" : "一键对齐此曲"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {libSongs.length > 0 && (
+        <div style={{ marginBottom: 10, padding: "8px 10px", border: "1px solid var(--bd)", borderRadius: 8, background: "var(--bg2)" }}>
+          <div className="row wrap" style={{ gap: 6 }}>
+            <span className="hint">直接从作品歌曲库选用：</span>
+            {libSongs.map((sg) => (
+              <button key={sg.id || sg.title} className="btn sm" disabled={aligning}
+                      onClick={() => void applySong(sg)}>
+                🎵 {sg.title}{sg.artist ? ` · ${sg.artist}` : ""}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div style={{ borderTop: "1px solid var(--bd)", paddingTop: 10 }}>
+        <div className="hint" style={{ marginBottom: 6 }}>或输入歌名 + 歌手查新歌 / 粘贴歌词结构化，选定后立即对齐选中字幕：</div>
+        <SongLookupPanel
+          key={panelKey}
+          seriesName={seriesName}
+          initialTitle={identRes?.identified?.title ?? ""}
+          initialArtist={identRes?.identified?.artist ?? ""}
+          initialRole={identRes?.identified?.role ?? "insert"}
+          initialLookup={identRes?.lookup ?? null}
+          confirmLabel={aligning ? "正在对齐并卡拍…" : `确认并对齐选中的 ${ids.length} 条字幕`}
+          busyConfirm={aligning}
+          onConfirm={applySong}
+          onCancel={onClose}
+        />
+      </div>
+    </Modal>
   );
 }

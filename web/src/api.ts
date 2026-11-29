@@ -1,6 +1,6 @@
 // 内核接口客户端。开发时由 Vite 代理到本地服务，打包后同源访问。
 import type { MediaInfo, Queued, UsageStats } from "./types";
-import type { Cfg, CliModel, ConfigState, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary } from "./types";
+import type { Cfg, CliModel, ConfigState, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, SongIdentifyResult, SongItem, SongLookupResult, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary } from "./types";
 
 const params = new URLSearchParams(location.search);
 // 桌面壳会注入 token；浏览器里调试时可以写在地址栏 ?token=
@@ -126,13 +126,24 @@ export const api = {
     call<{ synced: string[]; skipped: string[] }>(`/api/series/${encodeURIComponent(name)}/sync`, json("POST", { keys, pids })),
   setup: (pid: string, body: { preset: string; source: string; targets: string[]; series?: string; context?: string; synopsis?: string }) =>
     call<unknown>(`/api/projects/${pid}/setup`, json("POST", body)),
+  adoptSeries: (pid: string, series?: string) =>
+    call<{ pid: string; series: string }>(`/api/projects/${pid}/adopt_series`, json("POST", series ? { series } : {})),
   series: () => call<SeriesInfo[]>("/api/series"),
   glossary: (pid: string) => call<Glossary>(`/api/projects/${pid}/glossary`),
   putGlossary: (pid: string, terms: Term[]) => call<{ terms: Term[]; plan: PlanItem[] }>(`/api/projects/${pid}/glossary`, json("PUT", { terms })),
   readings: (pid: string) => call<Record<string, Reading[]>>(`/api/projects/${pid}/readings`),
   putReadings: (pid: string, body: Record<string, Reading[]>) => call<Record<string, Reading[]>>(`/api/projects/${pid}/readings`, json("PUT", body)),
-  seriesSongs: (name: string) => call<{ series: string; songs: { id: string; title: string; artist?: string; role?: string; source?: string; lines: { orig: string; tr?: Record<string, string> }[] }[] }>(`/api/series/${encodeURIComponent(name)}/songs`),
-  putSeriesSongs: (name: string, songs: unknown[]) => call<{ series: string; songs: unknown[] }>(`/api/series/${encodeURIComponent(name)}/songs`, json("PUT", { songs })),
+  seriesSongs: (name: string) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`),
+  putSeriesSongs: (name: string, songs: SongItem[]) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`, json("PUT", { songs })),
+  upsertSeriesSong: (name: string, song: SongItem) => call<{ series: string; song: SongItem; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs/upsert`, json("POST", { song })),
+  lookupSongs: (body: { title?: string; artist?: string; series?: string; provider?: string; custom_query?: string }) =>
+    call<SongLookupResult>("/api/songs/lookup", json("POST", body)),
+  fallbackSong: (body: { mode: "online" | "structure"; title?: string; artist?: string; series?: string; provider?: string; raw_text?: string; use_llm?: boolean; lang?: string }) =>
+    call<{ song: SongItem }>("/api/songs/fallback", json("POST", body)),
+  identifySong: (pid: string, ids: string[]) =>
+    call<SongIdentifyResult>(`/api/projects/${pid}/cues/identify_song`, json("POST", { ids })),
+  alignSong: (pid: string, body: { ids: string[]; song: SongItem; translate_missing?: boolean; save_to_library?: boolean }) =>
+    call<EditResult & { song: SongItem; matched: number; total: number; locked: number; translated: number; saved_to_library: boolean; saved_translations: number }>(`/api/projects/${pid}/cues/align_song`, json("POST", body)),
   researchSeries: (name: string, body: { query?: string; content_kind?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/series/${encodeURIComponent(name)}/research`, json("POST", body)),
   researchProject: (pid: string, body: { query?: string; episode?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/projects/${pid}/research`, json("POST", body)),
   components: () => call<ComponentStatus>("/api/components"),

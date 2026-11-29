@@ -14,6 +14,7 @@ import json
 import re
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from ..env import log
 
@@ -62,16 +63,34 @@ def parse_lrc(synced: str) -> list[dict]:
     return rows
 
 
-def fetch_lrclib(title: str, artist: str = "", query: str = "") -> list[dict]:
+_SONG_NOISE_RE = re.compile(
+    r"(?i)[\(\[（【][^)\]）】]*(?:tv\s*size|full\s*ver\.?|full\s*version|short\s*ver\.?|off\s*vocal|instrumental|karaoke|ver\.|remix|edit|live|op\d*|ed\d*)[^)\]）】]*[\)\]）】]"
+)
+_SONG_FEAT_RE = re.compile(r"(?i)\s*(?:feat\.?|ft\.?|cv[:：.\s]).*$")
+
+
+def _clean_song_query(text: str) -> str:
+    """去掉常见版本后缀/括号噪声，仅用于提高 LRCLIB 检索命中率，不改变显示名称。"""
+    s = (text or "").strip()
+    s = _SONG_NOISE_RE.sub(" ", s)
+    s = _SONG_FEAT_RE.sub("", s)
+    s = re.sub(r"[～〜~]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def fetch_lrclib(title: str = "", artist: str = "", query: str = "") -> list[dict]:
     """从免费公开歌词库 LRCLIB 检索准确歌词原文（优先保留 syncedLyrics 的精确逐句时间戳）。
+    - 传入 query 时走全文模糊检索（q=）；否则走结构化字段检索（track_name / artist_name）。
     返回 [{"title", "artist", "album", "duration", "lines": [str, ...], "timed_lines": [{"orig", "t"}], "source": "lrclib"}]。"""
     params = {}
-    if title.strip():
-        params["track_name"] = title.strip()
-    if artist.strip():
-        params["artist_name"] = artist.strip()
-    if not params and query.strip():
+    if query.strip():
         params["q"] = query.strip()
+    else:
+        if title.strip():
+            params["track_name"] = title.strip()
+        if artist.strip():
+            params["artist_name"] = artist.strip()
     if not params:
         return []
     url = "https://lrclib.net/api/search?" + urllib.parse.urlencode(params)
@@ -82,7 +101,7 @@ def fetch_lrclib(title: str, artist: str = "", query: str = "") -> list[dict]:
     if not isinstance(items, list):
         return []
     out = []
-    for it in items[:8]:
+    for it in items[:10]:
         synced = (it.get("syncedLyrics") or "").strip()
         timed = parse_lrc(synced) if synced else []
         plain = (it.get("plainLyrics") or "").strip()
@@ -106,6 +125,26 @@ def fetch_lrclib(title: str, artist: str = "", query: str = "") -> list[dict]:
     # 优先排带精确 LRC 时间戳的候选
     out.sort(key=lambda x: (not bool(x["timed_lines"]), -len(x["lines"])))
     return out
+
+
+def format_lrc_candidate(cand: dict) -> dict:
+    """将 LRCLIB 原始候选转为统一的歌曲候选结构（含预览与完整 lines）。"""
+    timed = cand.get("timed_lines") or []
+    if timed:
+        lines = [{"orig": r["orig"], "t": r["t"], "tr": {}} for r in timed]
+    else:
+        lines = [{"orig": ln, "tr": {}} for ln in (cand.get("lines") or [])]
+    return {
+        "title": (cand.get("title") or "").strip(),
+        "artist": (cand.get("artist") or "").strip(),
+        "album": (cand.get("album") or "").strip(),
+        "duration": float(cand.get("duration") or 0),
+        "has_lrc": bool(timed),
+        "line_count": len(lines),
+        "preview": [ln["orig"] for ln in lines[:4]],
+        "lines": lines,
+        "source": cand.get("source") or "lrclib",
+    }
 
 
 def _clean_query(q: str) -> str:
@@ -237,7 +276,31 @@ ONLINE_SUPPLEMENT_HINT = (
 
 LYRICS_ONLINE_SYSTEM = """你是歌词核对助手。请联网查询指定歌曲的官方标准歌词原文（不要翻译，不要加时间轴，不要编造未查到的词）。
 如果查不到确切官方歌词，lines 返回空数组 []。
-只输出 JSON：{"title": "歌名", "artist": "歌手", "lines": ["第一句", "第二句"]}"""
+只输出 JSON：{"title": "官方标准歌名", "artist": "官方歌手名", "lines": ["第一句", "第二句"]}"""
+
+CANONICAL_SONG_SYSTEM = """你是音乐曲目标准化助手。
+给你用户输入的歌名、歌手（可能含中文译名、罗马音、别名、版本后缀或小拼错）以及所属影视作品名。
+请给出这首歌在音乐平台（Spotify / Apple Music / LRCLIB）上最常用的**官方原名**和**官方歌手名**。
+严格规则：
+- 只还原你确信知道的歌曲；拿不准或没听过的新歌，title 和 artist 一律返回空字符串 ""，绝不要瞎猜！
+- 绝不要输出歌词。
+只输出 JSON：{"title": "官方原名", "artist": "官方歌手名"}"""
+
+STRUCTURE_LYRICS_SYSTEM = """你是歌词文本整理助手。
+给你一段用户粘贴的原始歌词文本（可能是纯原文、中日/中英交替双语、带 LRC 时间轴、或包含作词作曲/标题/空行等杂项）。
+请将其清洗并整理为逐句结构化 JSON：
+{
+  "title": "歌名（文本里有且用户未提供时提取，否则沿用用户提供的）",
+  "artist": "歌手（同上，没有可留空）",
+  "lines": [
+    {"orig": "第一句歌词原文", "tr": "对应译文（仅当粘贴文本里确实包含译文时填写，否则留空字符串，绝不要自己翻译或编造）"}
+  ]
+}
+要求：
+- 去除作词/作曲/编曲/演唱/标题等非歌词元信息行；
+- 若文本为双语对照（交替行、同行用 || / / 分隔、或分段对照），准确配对到同一条的 orig 和 tr；
+- 保留重复副歌，绝不删减或改写原词；
+- 只输出纯 JSON。"""
 
 
 def _resolve_research_cfg(cfg, provider: str = ""):
@@ -275,22 +338,261 @@ def _call_online_llm(cfg, system: str, prompt: str, cache_dir=None) -> tuple[dic
     return None, ""
 
 
-def fetch_lyrics_online(title: str, artist: str = "", cfg=None, cache_dir=None, provider: str = "") -> list[str]:
-    """第二层歌词兜底：当 LRCLIB 查不到冷门歌时，若接口支持联网（agy / OpenRouter :online），联网查官方歌词原文。"""
+def canonicalize_song_name(title: str, artist: str = "", series: str = "",
+                           cfg=None, cache_dir=None, provider: str = "") -> dict:
+    """阶段 2：通过模型（优先联网接口，其次离线 LLM 仅还原已知曲目）将歌名/歌手名标准化，用于回查 LRCLIB。
+    返回 {"title": str, "artist": str, "source": str}；未命中或未配置模型时 title 为空。"""
+    empty = {"title": "", "artist": "", "source": ""}
     if cfg is None or cfg.llm_mode() != "api" or not (title or "").strip():
-        return []
+        return empty
+    rcfg = _resolve_research_cfg(cfg, provider)
+    prompt = (
+        f"用户输入歌名：{title.strip()}\n"
+        f"用户输入歌手：{(artist or '（未填）').strip()}\n"
+        f"所属作品：{(series or '（未知）').strip()}\n\n"
+        "请给出官方标准原名和歌手名。"
+    )
+    try:
+        parsed, src_tag = _call_online_llm(rcfg, CANONICAL_SONG_SYSTEM, prompt, cache_dir=cache_dir)
+        if not src_tag:
+            from .client import LLM
+
+            llm = LLM(rcfg, cache_dir=cache_dir, purpose="organize")
+            parsed = llm.chat_json(CANONICAL_SONG_SYSTEM, prompt)
+            src_tag = "llm:offline"
+        if isinstance(parsed, dict) and (parsed.get("title") or "").strip():
+            return {
+                "title": str(parsed["title"]).strip(),
+                "artist": str(parsed.get("artist") or "").strip(),
+                "source": src_tag,
+            }
+    except Exception as e:
+        log(f"歌曲标准名还原跳过：{e}")
+    return empty
+
+
+def lookup_song_candidates(title: str = "", artist: str = "", series: str = "",
+                           cfg=None, cache_dir=None, provider: str = "",
+                           custom_query: str = "") -> dict:
+    """统一歌曲检索原语（阶段 1~3，绝不落盘、交由调用方或用户点选确认）：
+    - 若提供 custom_query：直接走 LRCLIB 全文模糊搜索（用于用户二次改词重搜）。
+    - 否则按三阶段递进：
+      1. LRCLIB 阶梯直查（去噪后 track_name+artist_name -> track_name）；
+      2. 模型标准化歌名/歌手（联网优先，离线仅还原已知名）-> 回查 LRCLIB 严格字段；
+      3. LRCLIB 全文模糊搜索 q=（先用标准信息搜 -> 搜不到再用用户输入搜）。
+    返回 {"stage", "canonical", "searched_queries", "candidates"}。"""
+    searched: list[str] = []
+    canonical = {"title": "", "artist": "", "source": ""}
+
+    def _dedup_key(c: dict) -> tuple:
+        return (c["title"].lower(), c["artist"].lower(), c["line_count"], c["has_lrc"])
+
+    def _pack(raw_items: list[dict], stage: str) -> dict:
+        seen = set()
+        cands = []
+        for it in raw_items:
+            fc = format_lrc_candidate(it)
+            k = _dedup_key(fc)
+            if k not in seen:
+                seen.add(k)
+                cands.append(fc)
+        return {
+            "stage": stage if cands else "empty",
+            "canonical": canonical,
+            "searched_queries": searched,
+            "candidates": cands,
+        }
+
+    cq = (custom_query or "").strip()
+    if cq:
+        searched.append(f"q:{cq}")
+        return _pack(fetch_lrclib(query=cq), "lrclib_fulltext")
+
+    raw_t = (title or "").strip()
+    raw_a = (artist or "").strip()
+    ct = _clean_song_query(raw_t) or raw_t
+    ca = _clean_song_query(raw_a) or raw_a
+
+    # 阶段 1：LRCLIB 阶梯直查
+    tried_exact: set[tuple[str, str]] = set()
+
+    def _try_exact(t: str, a: str) -> list[dict]:
+        t, a = t.strip(), a.strip()
+        if not t or (t, a) in tried_exact:
+            return []
+        tried_exact.add((t, a))
+        searched.append(f"exact:{t}" + (f" / {a}" if a else ""))
+        return fetch_lrclib(title=t, artist=a)
+
+    for t_arg, a_arg in ((ct, ca), (ct, ""), (raw_t, raw_a)):
+        hits = _try_exact(t_arg, a_arg)
+        if hits:
+            return _pack(hits, "lrclib_exact")
+
+    # 阶段 2：模型标准化歌名/歌手 -> 回查 LRCLIB
+    canonical = canonicalize_song_name(raw_t, raw_a, series=series, cfg=cfg, cache_dir=cache_dir, provider=provider)
+    cn_t = _clean_song_query(canonical["title"]) or canonical["title"]
+    cn_a = _clean_song_query(canonical["artist"]) or canonical["artist"]
+    if cn_t:
+        for t_arg, a_arg in ((cn_t, cn_a), (cn_t, ""), (canonical["title"], canonical["artist"])):
+            hits = _try_exact(t_arg, a_arg)
+            if hits:
+                return _pack(hits, "lrclib_canonical")
+
+    # 阶段 3：LRCLIB 全文模糊搜索 q=（先用标准信息 -> 搜不到用用户输入）
+    tried_q: set[str] = set()
+    q_list: list[str] = []
+    if cn_t:
+        if cn_a:
+            q_list.append(f"{cn_t} {cn_a}")
+        q_list.append(cn_t)
+    if ct:
+        if ca:
+            q_list.append(f"{ct} {ca}")
+        q_list.append(ct)
+    if raw_t and raw_t != ct:
+        q_list.append(f"{raw_t} {raw_a}".strip())
+
+    for q in q_list:
+        q = q.strip()
+        if not q or q in tried_q:
+            continue
+        tried_q.add(q)
+        searched.append(f"q:{q}")
+        hits = fetch_lrclib(query=q)
+        if hits:
+            return _pack(hits, "lrclib_fulltext")
+
+    return _pack([], "empty")
+
+
+def fetch_lyrics_online_draft(title: str, artist: str = "", series: str = "",
+                              cfg=None, cache_dir=None, provider: str = "") -> dict | None:
+    """阶段 4a 兜底：当 LRCLIB 查不到冷门歌时，使用带联网能力的接口查官方歌词原文（带上作品名消歧）。
+    返回 {"title", "artist", "lines": [{"orig", "tr": {}}], "source"} 或 None。"""
+    if cfg is None or cfg.llm_mode() != "api" or not (title or "").strip():
+        return None
     rcfg = _resolve_research_cfg(cfg, provider)
     try:
-        prompt = f"请查询歌曲官方歌词原文：\n歌名：{title.strip()}\n歌手：{(artist or '未知').strip()}"
+        prompt = (
+            f"请查询歌曲官方歌词原文：\n"
+            f"歌名：{title.strip()}\n"
+            f"歌手：{(artist or '未知').strip()}\n"
+            f"所属作品：{(series or '未知').strip()}"
+        )
         parsed, src_tag = _call_online_llm(rcfg, LYRICS_ONLINE_SYSTEM, prompt, cache_dir=cache_dir)
         if isinstance(parsed, dict) and parsed.get("lines"):
             lines = [str(x).strip() for x in parsed["lines"] if str(x).strip()]
             if lines:
-                log(f"歌词联网兜底（{src_tag}）：获取到《{title}》{len(lines)} 句歌词")
-                return lines
+                out_title = str(parsed.get("title") or title).strip()
+                out_artist = str(parsed.get("artist") or artist).strip()
+                log(f"歌词联网兜底（{src_tag}）：获取到《{out_title}》{len(lines)} 句歌词")
+                return {
+                    "title": out_title,
+                    "artist": out_artist,
+                    "lines": [{"orig": ln, "tr": {}} for ln in lines],
+                    "source": src_tag or "online",
+                }
     except Exception as e:
         log(f"歌词联网兜底跳过：{e}")
-    return []
+    return None
+
+
+def fetch_lyrics_online(title: str, artist: str = "", series: str = "",
+                        cfg=None, cache_dir=None, provider: str = "") -> list[str]:
+    """兼容旧调用：返回纯原文句子列表。"""
+    draft = fetch_lyrics_online_draft(title, artist, series=series, cfg=cfg, cache_dir=cache_dir, provider=provider)
+    return [ln["orig"] for ln in (draft or {}).get("lines", [])]
+
+
+def _parse_lyrics_local(raw_text: str, tgt_code: str = "zh-Hans") -> list[dict]:
+    """本地确定性歌词解析：兼容 LRC 时间轴、原文 || 译文、纯逐行文本。"""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    lrc_rows = parse_lrc(text)
+    if lrc_rows and len(lrc_rows) >= max(2, len([x for x in text.splitlines() if x.strip()]) // 2):
+        out = []
+        for r in lrc_rows:
+            parts = r["orig"].split("||", 1)
+            orig = parts[0].strip()
+            tr_txt = parts[1].strip() if len(parts) > 1 else ""
+            if orig:
+                out.append({"orig": orig, "t": r["t"], "tr": {tgt_code: tr_txt} if tr_txt else {}})
+        return out
+    out = []
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        parts = ln.split("||", 1)
+        orig = parts[0].strip()
+        tr_txt = parts[1].strip() if len(parts) > 1 else ""
+        if orig:
+            out.append({"orig": orig, "tr": {tgt_code: tr_txt} if tr_txt else {}})
+    return out
+
+
+def structure_lyrics_text(raw_text: str, title: str = "", artist: str = "",
+                          tgt_code: str = "zh-Hans", cfg=None, cache_dir=None,
+                          provider: str = "", use_llm: bool = True) -> dict:
+    """阶段 4b 兜底：将用户粘贴的任意格式歌词（纯原文 / 双语对照 / 带杂项网抄文本 / LRC）结构化为标准歌曲草稿。"""
+    text = (raw_text or "").strip()
+    out_title = (title or "").strip()
+    out_artist = (artist or "").strip()
+    if not text:
+        return {"title": out_title, "artist": out_artist, "lines": [], "source": "manual"}
+
+    # 如果已经是标准 LRC 时间轴文本，优先本地无损保留精确时间戳 t
+    lrc_rows = parse_lrc(text)
+    non_empty = [x for x in text.splitlines() if x.strip()]
+    if lrc_rows and len(lrc_rows) >= max(2, len(non_empty) // 2):
+        return {
+            "title": out_title,
+            "artist": out_artist,
+            "lines": _parse_lyrics_local(text, tgt_code=tgt_code),
+            "source": "manual:lrc",
+        }
+
+    rcfg = _resolve_research_cfg(cfg, provider)
+    if use_llm and rcfg is not None and rcfg.llm_mode() == "api":
+        try:
+            from .client import LLM
+
+            llm = LLM(rcfg, cache_dir=cache_dir, purpose="organize")
+            prompt = (
+                f"参考歌名：{out_title or '（未提供，可从文本提取）'}\n"
+                f"参考歌手：{out_artist or '（未提供，可从文本提取）'}\n\n"
+                f"用户粘贴的原始歌词文本：\n{text[:15000]}"
+            )
+            parsed = llm.chat_json(STRUCTURE_LYRICS_SYSTEM, prompt)
+            if isinstance(parsed, dict) and isinstance(parsed.get("lines"), list):
+                lines = []
+                for item in parsed["lines"]:
+                    if isinstance(item, str) and item.strip():
+                        lines.append({"orig": item.strip(), "tr": {}})
+                    elif isinstance(item, dict) and (item.get("orig") or "").strip():
+                        tr_txt = str(item.get("tr") or "").strip()
+                        lines.append({
+                            "orig": str(item["orig"]).strip(),
+                            "tr": {tgt_code: tr_txt} if tr_txt else {},
+                        })
+                if lines:
+                    return {
+                        "title": out_title or str(parsed.get("title") or "").strip(),
+                        "artist": out_artist or str(parsed.get("artist") or "").strip(),
+                        "lines": lines,
+                        "source": "manual:ai",
+                    }
+        except Exception as e:
+            log(f"歌词文本 AI 结构化失败，回退本地逐行解析：{e}")
+
+    return {
+        "title": out_title,
+        "artist": out_artist,
+        "lines": _parse_lyrics_local(text, tgt_code=tgt_code),
+        "source": "manual",
+    }
 
 
 def research_work(query: str, content_kind: str = "auto", cfg=None, cache_dir=None,

@@ -51,6 +51,75 @@ def _song_id(title: str, artist: str = "") -> str:
     return slug or "song"
 
 
+def normalize_song(item: dict) -> dict | None:
+    """规范化单首歌曲数据结构，确保 id/title/lines 字段干净一致。"""
+    if not isinstance(item, dict):
+        return None
+    title = str(item.get("title") or "").strip()
+    if not title:
+        return None
+    artist = str(item.get("artist") or "").strip()
+    role = str(item.get("role") or "insert").strip() or "insert"
+    source = str(item.get("source") or "manual").strip() or "manual"
+    sid = str(item.get("id") or "").strip() or _song_id(title, artist)
+    norm_lines = []
+    for ln in (item.get("lines") or []):
+        if isinstance(ln, str):
+            orig = ln.strip()
+            if orig:
+                norm_lines.append({"orig": orig, "tr": {}})
+        elif isinstance(ln, dict):
+            orig = str(ln.get("orig") or "").strip()
+            if not orig:
+                continue
+            tr_raw = ln.get("tr")
+            tr_map = {str(k): str(v).strip() for k, v in tr_raw.items() if str(v).strip()} if isinstance(tr_raw, dict) else {}
+            row: dict = {"orig": orig, "tr": tr_map}
+            if ln.get("t") is not None:
+                try:
+                    row["t"] = round(float(ln["t"]), 3)
+                except (TypeError, ValueError):
+                    pass
+            norm_lines.append(row)
+    if not norm_lines:
+        return None
+    return {
+        "id": sid,
+        "title": title,
+        "artist": artist,
+        "role": role,
+        "source": source,
+        "lines": norm_lines,
+    }
+
+
+def upsert_song(series_dir: Path, song_item: dict) -> dict:
+    """新增或更新作品歌曲库中的单首歌曲；若同 id 已存在，自动保留相同原文行的既有译文。"""
+    clean = normalize_song(song_item)
+    if not clean:
+        raise ValueError("歌曲标题和歌词不能为空")
+    songs = load_songs(series_dir)
+    existing = next((s for s in songs if s.get("id") == clean["id"]), None)
+    if existing:
+        old_tr_by_orig = {}
+        for ln in existing.get("lines") or []:
+            key = _strip_music(ln.get("orig", ""))
+            tr = ln.get("tr") or {}
+            if key and tr:
+                old_tr_by_orig[key] = dict(tr)
+        for ln in clean["lines"]:
+            key = _strip_music(ln.get("orig", ""))
+            if key in old_tr_by_orig:
+                merged = dict(old_tr_by_orig[key])
+                merged.update(ln.get("tr") or {})
+                ln["tr"] = merged
+        songs = [clean if s.get("id") == clean["id"] else s for s in songs]
+    else:
+        songs.append(clean)
+    save_songs(series_dir, songs)
+    return clean
+
+
 _PARENS_RE = re.compile(r"[（(\[][^）)\]]{1,24}[）)\]]")
 _JA_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 
@@ -412,11 +481,79 @@ def identify_song_from_audio(orig_wav, a: float, b: float, block_cues: list[dict
     return None
 
 
+def _apply_song_to_block(cues: list[dict], idxs: list[int], song: dict,
+                         mapping: dict[int, tuple[int, int]], cfg,
+                         orig_wav=None, vocals_wav=None, tgt_code: str = "zh-Hans") -> int:
+    """将已匹配好的 song + mapping 应用到 cues[idxs]（原位替换 orig、锁定已有译文、声学卡拍/LRC 校准）。"""
+    block = [cues[i] for i in idxs]
+    # 先记录 2 对 1 共享同一行的相邻 cue 对（如 花は主 + 鳥は友 -> 花はあるじ 鳥は友）
+    split_pairs: dict[int, tuple[str, str]] = {}
+    ordered_bis = sorted(mapping)
+    k_idx = 0
+    while k_idx + 1 < len(ordered_bis):
+        b1, b2 = ordered_bis[k_idx], ordered_bis[k_idx + 1]
+        if b2 == b1 + 1 and mapping[b1] == mapping[b2] and mapping[b1][1] - mapping[b1][0] == 1:
+            line_orig = song["lines"][mapping[b1][0]].get("orig", "")
+            sp = _split_line_for_two_cues(line_orig, block[b1]["orig"]["text"], block[b2]["orig"]["text"])
+            if sp is not None:
+                split_pairs[b1] = (sp[0], "first")
+                split_pairs[b2] = (sp[1], "second")
+                k_idx += 2
+                continue
+        k_idx += 1
+
+    matched_cues = []
+    for bi, (j0, j1) in sorted(mapping.items()):
+        c = block[bi]
+        if bi in split_pairs:
+            std_orig = split_pairs[bi][0]
+        else:
+            std_orig = _join_orig(song["lines"], j0, j1)
+        if not std_orig.startswith(("♪", "♬")):
+            std_orig = "♪ " + std_orig
+        c["orig"]["text"] = std_orig
+        ref = {"id": song["id"], "title": song["title"], "lines": [j0, j1]}
+        if bi in split_pairs:
+            ref["split"] = split_pairs[bi][1]
+        c["song_ref"] = ref
+        if bi not in split_pairs:
+            tr_parts = [(song["lines"][k].get("tr") or {}).get(tgt_code, "").strip() for k in range(j0, j1)]
+            if tr_parts and all(tr_parts):
+                locked_tr = " ".join(tr_parts)
+                if not locked_tr.startswith(("♪", "♬")):
+                    locked_tr = "♪ " + locked_tr
+                c.setdefault("tr", {})[tgt_code] = {"text": locked_tr}
+                c["song_locked"] = True
+        matched_cues.append(c)
+
+    # 时间轴校准：优先对替换后的官方歌词做二次声学强制对齐；否则退回 LRC 偏移校准。
+    realigned = 0
+    align_wav = vocals_wav if (vocals_wav and Path(vocals_wav).exists()) else orig_wav
+    if (matched_cues and align_wav and Path(align_wav).exists()
+            and getattr(getattr(cfg, "asr", None), "api_timing_provider", "") == "forced_align"):
+        try:
+            from ..sources import forced_align
+
+            src_lang = (matched_cues[0].get("orig") or {}).get("lang") or ""
+            prev_cue_end = cues[idxs[0] - 1]["end"] + 0.05 if idxs[0] > 0 else None
+            next_cue_start = cues[idxs[-1] + 1]["start"] - 0.05 if idxs[-1] + 1 < len(cues) else None
+            realigned = forced_align.align_subset(block, align_wav, language=src_lang,
+                                                  c=cfg.asr.model_dump(), min_start_s=prev_cue_end,
+                                                  max_end_s=next_cue_start)
+            if realigned:
+                log(f"歌曲对齐：已对《{song['title']}》的 {realigned} 句歌词完成二次声学卡拍")
+        except Exception as e:
+            log(f"歌曲对齐：二次声学卡拍跳过（{e}）")
+    if not realigned:
+        _calibrate_block_timing_with_lrc(block, mapping, song["lines"])
+    return len(matched_cues)
+
+
 def align_and_fill_songs(cues: list[dict], series_dir: Path | None, cfg, cache_dir=None,
                          orig_wav=None, tgt_code: str = "zh-Hans", vocals_wav=None) -> int:
     """在翻译前对 cues 中连续的 song 区间进行歌曲库匹配与官方歌词对齐。
     - 命中作品歌曲库且已有译文 → 替换 orig 并锁定 tr（cue["song_locked"] = True，翻译阶段跳过重翻）；
-    - 未命中 → 用完整原声辨认歌名，查 LRCLIB 拿官方歌词对齐替换 orig，待翻译后入库；
+    - 未命中 → 用完整原声辨认歌名，走统一四阶段查词内核（以本集 ASR 模糊对齐为客观验真门槛），待翻译后入库；
     - 支持 1 对多合并与 2 对 1 拆分（如「花はあるじ 鳥は友」拆给「花は主」「鳥は友」）；
     - 若开启了本机强制对齐（forced_align）且有人声/原声音频，对替换后的官方歌词做二次声学卡拍。
     返回成功对齐的句子数。"""
@@ -432,113 +569,110 @@ def align_and_fill_songs(cues: list[dict], series_dir: Path | None, cfg, cache_d
         if song:
             log(f"歌曲对齐：命中作品歌曲库《{song['title']}》（对齐 {len(mapping)}/{len(block)} 句）")
         else:
-            # 未命中库：用完整原声辨认歌名 + 查 LRCLIB
             ident = identify_song_from_audio(orig_wav, block[0]["start"], block[-1]["end"], block, cfg, cache_dir)
             if not ident:
                 continue
             from ..llm import research
 
-            found = research.fetch_lrclib(ident["title"], ident.get("artist", ""))
-            if not found and ident.get("artist"):
-                found = research.fetch_lrclib(ident["title"])
-            if not found:
-                # 第二层兜底：LRCLIB 未收录时尝试用带联网能力的接口查官方歌词原文
-                online_lines = research.fetch_lyrics_online(ident["title"], ident.get("artist", ""), cfg=cfg, cache_dir=cache_dir)
-                if online_lines:
-                    found = [{"title": ident["title"], "artist": ident.get("artist", ""), "lines": online_lines, "source": "online"}]
-            for cand in found:
-                timed = cand.get("timed_lines") or []
-                if timed:
-                    cand_lines = [{"orig": r["orig"], "t": r["t"], "tr": {}} for r in timed]
-                else:
-                    cand_lines = [{"orig": ln, "tr": {}} for ln in cand["lines"]]
+            series_name = getattr(getattr(cfg, "project", None), "series", "") or ""
+            lookup = research.lookup_song_candidates(
+                ident["title"], ident.get("artist", ""), series=series_name, cfg=cfg, cache_dir=cache_dir,
+            )
+            cands = list(lookup.get("candidates") or [])
+            if not cands:
+                online_draft = research.fetch_lyrics_online_draft(
+                    ident["title"], ident.get("artist", ""), series=series_name, cfg=cfg, cache_dir=cache_dir,
+                )
+                if online_draft:
+                    cands = [online_draft]
+            for cand in cands:
+                cand_lines = cand.get("lines") or []
                 m2, _ = align_block_to_lines(block, cand_lines)
                 if m2:
-                    song = {
-                        "id": _song_id(cand["title"], cand.get("artist", "")),
+                    song = normalize_song({
                         "title": cand["title"],
                         "artist": cand.get("artist", ""),
                         "role": ident.get("role") or "insert",
                         "lines": cand_lines,
                         "source": cand.get("source", "lrclib"),
-                    }
+                    })
+                    if not song:
+                        continue
                     mapping = m2
-                    songs.append(song)
+                    songs = [s for s in songs if s.get("id") != song["id"]] + [song]
                     if series_dir:
                         save_songs(series_dir, songs)
-                    log(f"歌曲对齐：识别为《{song['title']}》（{song.get('artist') or '未知歌手'}），已从 LRCLIB 对齐 {len(mapping)}/{len(block)} 句")
+                    log(f"歌曲对齐：识别为《{song['title']}》（{song.get('artist') or '未知歌手'}），已从 {song['source']} 对齐 {len(mapping)}/{len(block)} 句")
                     break
 
         if not song or not mapping:
             continue
 
-        # 先记录 2 对 1 共享同一行的相邻 cue 对（如 花は主 + 鳥は友 -> 花はあるじ 鳥は友）
-        split_pairs: dict[int, tuple[str, str]] = {}
-        ordered_bis = sorted(mapping)
-        k_idx = 0
-        while k_idx + 1 < len(ordered_bis):
-            b1, b2 = ordered_bis[k_idx], ordered_bis[k_idx + 1]
-            if b2 == b1 + 1 and mapping[b1] == mapping[b2] and mapping[b1][1] - mapping[b1][0] == 1:
-                line_orig = song["lines"][mapping[b1][0]].get("orig", "")
-                sp = _split_line_for_two_cues(line_orig, block[b1]["orig"]["text"], block[b2]["orig"]["text"])
-                if sp is not None:
-                    split_pairs[b1] = (sp[0], "first")
-                    split_pairs[b2] = (sp[1], "second")
-                    k_idx += 2
-                    continue
-            k_idx += 1
-
-        # 用公式化替换标准歌词原文与锁定译文
-        matched_cues = []
-        for bi, (j0, j1) in sorted(mapping.items()):
-            c = block[bi]
-            if bi in split_pairs:
-                std_orig = split_pairs[bi][0]
-            else:
-                std_orig = _join_orig(song["lines"], j0, j1)
-            if not std_orig.startswith(("♪", "♬")):
-                std_orig = "♪ " + std_orig
-            c["orig"]["text"] = std_orig
-            ref = {"id": song["id"], "title": song["title"], "lines": [j0, j1]}
-            if bi in split_pairs:
-                ref["split"] = split_pairs[bi][1]
-            c["song_ref"] = ref
-            if bi not in split_pairs:
-                # 若区间内每一行都已有锁定译文，拼接后直接锁定
-                tr_parts = [(song["lines"][k].get("tr") or {}).get(tgt_code, "").strip() for k in range(j0, j1)]
-                if tr_parts and all(tr_parts):
-                    locked_tr = " ".join(tr_parts)
-                    if not locked_tr.startswith(("♪", "♬")):
-                        locked_tr = "♪ " + locked_tr
-                    c.setdefault("tr", {})[tgt_code] = {"text": locked_tr}
-                    c["song_locked"] = True
-            matched_cues.append(c)
-            aligned_total += 1
-
-        # 时间轴校准：优先对替换后的官方歌词做二次声学强制对齐（仅耗时 1~2s，兼容 TV-Size 剪辑与角色清唱）；
-        # 若未启用 forced_align 或无音频，再退回到 LRC 偏移校准。
-        realigned = 0
-        align_wav = vocals_wav if (vocals_wav and Path(vocals_wav).exists()) else orig_wav
-        if (align_wav and Path(align_wav).exists()
-                and getattr(getattr(cfg, "asr", None), "api_timing_provider", "") == "forced_align"):
-            try:
-                from ..sources import forced_align
-
-                src_lang = (matched_cues[0].get("orig") or {}).get("lang") or ""
-                prev_cue_end = cues[idxs[0] - 1]["end"] + 0.05 if idxs[0] > 0 else None
-                next_cue_start = cues[idxs[-1] + 1]["start"] - 0.05 if idxs[-1] + 1 < len(cues) else None
-                # 整段 block（含已匹配与未匹配句）一起单调对齐，确保相邻句不交叉重叠且不侵入前后对话
-                realigned = forced_align.align_subset(block, align_wav, language=src_lang,
-                                                      c=cfg.asr.model_dump(), min_start_s=prev_cue_end,
-                                                      max_end_s=next_cue_start)
-                if realigned:
-                    log(f"歌曲对齐：已对《{song['title']}》的 {realigned} 句歌词完成二次声学卡拍")
-            except Exception as e:
-                log(f"歌曲对齐：二次声学卡拍跳过（{e}）")
-        if not realigned:
-            _calibrate_block_timing_with_lrc(block, mapping, song["lines"])
+        aligned_total += _apply_song_to_block(
+            cues, idxs, song, mapping, cfg, orig_wav=orig_wav, vocals_wav=vocals_wav, tgt_code=tgt_code,
+        )
 
     return aligned_total
+
+
+def align_selected_cues_with_song(cues: list[dict], target_ids: list[str], song_item: dict, cfg,
+                                  orig_wav=None, vocals_wav=None, tgt_code: str = "zh-Hans") -> dict:
+    """审校页多选「对齐歌曲」核心：针对用户指定的 target_ids 与确认好的 song 做对齐、锁定译文与时间轴校准。
+    - 绝不修改传入 cues（内部深拷贝）；
+    - 返回 {"song", "matched", "total", "locked", "updates", "need_translate_ids", "aligned_cues"}。"""
+    import copy
+
+    song = normalize_song(song_item)
+    if not song:
+        raise ValueError("无效的歌曲数据（缺少歌名或歌词）")
+    want = set(target_ids)
+    work = copy.deepcopy(cues)
+    idxs = [i for i, c in enumerate(work) if c["id"] in want]
+    if not idxs:
+        return {"song": song, "matched": 0, "total": 0, "locked": 0, "updates": {}, "need_translate_ids": [], "aligned_cues": []}
+
+    for i in idxs:
+        work[i]["type"] = "song"
+    block = [work[i] for i in idxs]
+    mapping, avg_sim = align_block_to_lines(block, song["lines"])
+
+    matched = 0
+    if mapping:
+        matched = _apply_song_to_block(
+            work, idxs, song, mapping, cfg, orig_wav=orig_wav, vocals_wav=vocals_wav, tgt_code=tgt_code,
+        )
+
+    updates: dict[str, dict] = {}
+    need_translate_ids: list[str] = []
+    locked = 0
+    for i in idxs:
+        c = work[i]
+        cid = c["id"]
+        upd: dict = {"type": "song"}
+        if c.get("song_ref"):
+            upd["orig"] = c["orig"]["text"]
+            upd["start"] = c["start"]
+            upd["end"] = c["end"]
+            if c.get("song_locked") and tgt_code in (c.get("tr") or {}):
+                upd["tr"] = {tgt_code: c["tr"][tgt_code]["text"]}
+                locked += 1
+            else:
+                need_translate_ids.append(cid)
+        else:
+            need_translate_ids.append(cid)
+        updates[cid] = upd
+
+    return {
+        "song": song,
+        "matched": matched,
+        "total": len(idxs),
+        "avg_sim": round(avg_sim, 1),
+        "locked": locked,
+        "updates": updates,
+        "need_translate_ids": need_translate_ids,
+        "aligned_cues": [work[i] for i in idxs],
+        "work_cues": work,
+    }
 
 
 def save_translated_songs(cues: list[dict], series_dir: Path | None, tgt_code: str) -> int:

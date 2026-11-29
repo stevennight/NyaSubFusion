@@ -1,28 +1,23 @@
 // 作品页：一部作品的东西放一起——各集、默认设置（新建这部作品的集时复制一份）、各集共用的节目说明和术语。
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { SongLookupPanel } from "../components/SongLookupModal";
 import { TemplateEditor } from "../components/TemplateEditor";
 import { useStore } from "../store";
-import type { SeriesDoc } from "../types";
+import type { SeriesDoc, SongItem } from "../types";
 import { useOpenVideo } from "./Library";
 import { SeriesNotes } from "./Notes";
 import { briefError, STAGE_LBL } from "../util";
 
 export type SeriesTab = "eps" | "settings" | "notes" | "songs";
 
-interface SongItem {
-  id: string; title: string; artist?: string; role?: string; source?: string;
-  lines: { orig: string; tr?: Record<string, string> }[];
-}
-
 function SeriesSongsPanel({ name }: { name: string }) {
   const s = useStore();
   const [songs, setSongs] = useState<SongItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [title, setTitle] = useState("");
-  const [artist, setArtist] = useState("");
-  const [role, setRole] = useState("OP");
-  const [lyricsText, setLyricsText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [editing, setEditing] = useState<SongItem | null>(null);
+  const [panelKey, setPanelKey] = useState(0);
 
   const load = () => {
     setLoading(true);
@@ -30,24 +25,19 @@ function SeriesSongsPanel({ name }: { name: string }) {
   };
   useEffect(() => { load(); }, [name]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const addSong = async () => {
-    const t = title.trim();
-    const lines = lyricsText.split(/\r?\n/).map((ln) => ln.trim()).filter(Boolean).map((ln) => {
-      const parts = ln.split("||");
-      const orig = parts[0].trim();
-      const tr = parts[1]?.trim();
-      const trMap: Record<string, string> = tr ? { "zh-Hans": tr } : {};
-      return { orig, tr: trMap };
-    });
-    if (!t || !lines.length) return;
-    const id = `${t}-${artist}`.toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff]+/g, "-").replace(/^-|-$/g, "") || `song-${Date.now()}`;
-    const next = [...songs.filter((x) => x.id !== id), { id, title: t, artist: artist.trim(), role, source: "manual", lines }];
+  const saveSong = async (song: SongItem) => {
+    setSaving(true);
     try {
-      await api.putSeriesSongs(name, next);
-      setSongs(next);
-      setTitle(""); setArtist(""); setLyricsText("");
-      s.toast(`已加入歌曲《${t}》（${lines.length} 句），后续各集将自动对齐复用`);
-    } catch (e) { s.setError((e as Error).message); }
+      const r = await api.upsertSeriesSong(name, song);
+      setSongs(r.songs ?? []);
+      setEditing(null);
+      setPanelKey((k) => k + 1);
+      s.toast(`已保存《${r.song.title}》（${r.song.lines.length} 句），后续各集将自动对齐复用`);
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const removeSong = async (id: string) => {
@@ -55,6 +45,7 @@ function SeriesSongsPanel({ name }: { name: string }) {
     try {
       await api.putSeriesSongs(name, next);
       setSongs(next);
+      if (editing?.id === id) setEditing(null);
       s.toast("已移除歌曲");
     } catch (e) { s.setError((e as Error).message); }
   };
@@ -64,44 +55,53 @@ function SeriesSongsPanel({ name }: { name: string }) {
       <div className="card">
         <div className="row" style={{ marginBottom: 8 }}>
           <b>作品歌曲库（跨集复用 OP / ED / 插曲）</b>
-          <span className="hint">按实际唱到的歌词片段自动模糊对齐，不绑死集数</span>
+          <span className="hint">按实际唱到的歌词片段自动模糊对齐，不绑死集数；首次翻译后自动沉淀译文并跨集锁定</span>
         </div>
         {loading ? <div className="dim">加载中…</div> : songs.length === 0 ? (
-          <div className="dim">还没有收录歌曲。运行翻译时会自动辨曲入库，也可以在下方手工粘贴歌词。</div>
+          <div className="dim">还没有收录歌曲。在下方输入歌名（+ 歌手）即可自动搜词并结构化入库，运行翻译时也会自动辨曲入库。</div>
         ) : (
           <table className="tb">
-            <thead><tr><th>歌名</th><th>歌手</th><th>类型</th><th>句数</th><th /></tr></thead>
+            <thead><tr><th>歌名</th><th>歌手</th><th>类型</th><th>句数 / 译文</th><th>来源</th><th /></tr></thead>
             <tbody>
-              {songs.map((sg) => (
-                <tr key={sg.id}>
-                  <td><b>{sg.title}</b></td>
-                  <td>{sg.artist || "—"}</td>
-                  <td><span className="chip mini">{sg.role || "song"}</span></td>
-                  <td>{sg.lines?.length ?? 0} 句</td>
-                  <td style={{ textAlign: "right" }}><button className="btn sm" onClick={() => removeSong(sg.id)}>删除</button></td>
-                </tr>
-              ))}
+              {songs.map((sg) => {
+                const trCount = (sg.lines ?? []).filter((ln) => Object.values(ln.tr ?? {}).some((v) => v?.trim())).length;
+                const hasLrc = (sg.lines ?? []).some((ln) => ln.t !== undefined);
+                return (
+                  <tr key={sg.id || sg.title}>
+                    <td><b>{sg.title}</b>{hasLrc && <span className="chip ok mini" style={{ marginLeft: 6 }}>LRC</span>}</td>
+                    <td>{sg.artist || "—"}</td>
+                    <td><span className="chip mini">{sg.role || "song"}</span></td>
+                    <td>{sg.lines?.length ?? 0} 句{trCount > 0 ? <span className="dim">（已锁译 {trCount} 句）</span> : ""}</td>
+                    <td><span className="dim">{sg.source || "manual"}</span></td>
+                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                      <button className="btn sm" onClick={() => { setEditing(sg); setPanelKey((k) => k + 1); }}>查看/编辑</button>{" "}
+                      <button className="btn sm ghost" onClick={() => removeSong(sg.id || "")}>删除</button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
       </div>
       <div className="card">
-        <div style={{ fontWeight: 500, marginBottom: 8 }}>手工粘贴歌词入库（查不到冷门歌时兜底）</div>
-        <div className="row wrap" style={{ gap: 8, marginBottom: 8 }}>
-          <input className="inp" style={{ flex: 1, minWidth: 160 }} placeholder="歌名（如 God FATE）" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <input className="inp" style={{ flex: 1, minWidth: 140 }} placeholder="歌手（可选）" value={artist} onChange={(e) => setArtist(e.target.value)} />
-          <select className="inp" style={{ width: 110 }} value={role} onChange={(e) => setRole(e.target.value)}>
-            <option value="OP">OP</option><option value="ED">ED</option><option value="insert">插曲/童谣</option>
-          </select>
-        </div>
-        <textarea className="inp" rows={6} style={{ width: "100%", fontFamily: "inherit" }}
-                  placeholder={"每行一句原文；如需同时锁定中文译文，写成：原文 || 中文译文"}
-                  value={lyricsText} onChange={(e) => setLyricsText(e.target.value)} />
-        <div className="row" style={{ marginTop: 8 }}>
-          <span className="hint">支持粘贴完整版歌词（1 番 + 2 番），各集会自动对齐实际唱到的段落</span>
+        <div className="row" style={{ marginBottom: 8 }}>
+          <b>{editing ? `编辑歌曲《${editing.title}》` : "智能查找并录入歌曲（输入歌名 + 歌手自动搜词，译文非必填）"}</b>
           <span className="sp" />
-          <button className="btn pri" disabled={!title.trim() || !lyricsText.trim()} onClick={addSong}>保存到作品歌曲库</button>
+          {editing && <button className="btn sm ghost" onClick={() => { setEditing(null); setPanelKey((k) => k + 1); }}>取消编辑</button>}
         </div>
+        <SongLookupPanel
+          key={`${name}:${panelKey}`}
+          seriesName={name}
+          initialTitle={editing?.title ?? ""}
+          initialArtist={editing?.artist ?? ""}
+          initialRole={editing?.role ?? "OP"}
+          initialDraft={editing}
+          confirmLabel={editing ? "保存修改" : "保存到作品歌曲库"}
+          busyConfirm={saving}
+          onConfirm={saveSong}
+          onCancel={editing ? () => { setEditing(null); setPanelKey((k) => k + 1); } : undefined}
+        />
       </div>
     </div>
   );
