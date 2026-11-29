@@ -1,6 +1,7 @@
 // 作品页：一部作品的东西放一起——各集、默认设置（新建这部作品的集时复制一份）、各集共用的节目说明和术语。
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { Modal } from "../components/Modal";
 import { SongLookupPanel } from "../components/SongLookupModal";
 import { TemplateEditor } from "../components/TemplateEditor";
 import { useStore } from "../store";
@@ -107,12 +108,72 @@ function SeriesSongsPanel({ name }: { name: string }) {
   );
 }
 
+export function ImportSeriesModal({ defaultName = "", onClose, onDone }: {
+  defaultName?: string; onClose: () => void; onDone: (name: string) => void;
+}) {
+  const s = useStore();
+  const [file, setFile] = useState<File | null>(null);
+  const [target, setTarget] = useState(defaultName);
+  const [mode, setMode] = useState<"merge" | "replace">("merge");
+  const [busy, setBusy] = useState(false);
+
+  const onPick = (f: File | null) => {
+    setFile(f);
+    if (f && !target) setTarget(f.name.replace(/\.nyaseries\.zip$/i, "").replace(/\.zip$/i, ""));
+  };
+
+  const go = async () => {
+    if (!file) return;
+    setBusy(true);
+    try {
+      const buf = await file.arrayBuffer();
+      let bin = "";
+      const bytes = new Uint8Array(buf);
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      const res = await api.importSeries({ data: btoa(bin), name: target.trim() || undefined, mode });
+      s.toast(`已导入作品「${res.name}」（${res.files.join("、")}）`);
+      onDone(res.name);
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal onClose={onClose} width={520}>
+      <h3>{defaultName ? `导入更新到「${defaultName}」` : "导入作品包"}</h3>
+      <div className="kv" style={{ marginBottom: 10 }}>
+        <span className="lbl">作品包</span>
+        <input className="inp" type="file" accept=".zip" onChange={(e) => onPick(e.target.files?.[0] ?? null)} />
+        <span className="lbl">作品名</span>
+        <input className="inp" placeholder="留空则使用作品包里的原作品名" value={target} onChange={(e) => setTarget(e.target.value)} />
+        <span className="lbl">同名处理</span>
+        <div className="seg">
+          <button className={mode === "merge" ? "on" : ""} onClick={() => setMode("merge")}>合并（推荐）</button>
+          <button className={mode === "replace" ? "on" : ""} onClick={() => setMode("replace")}>完全覆盖</button>
+        </div>
+      </div>
+      <div className="hint" style={{ marginBottom: 12 }}>
+        {mode === "merge"
+          ? "默认设置（含版式与样式）更新为作品包里的版本（旧配置自动备份），术语表、读音词典和歌曲库与本机已有条目按词条合并。"
+          : "用作品包里的默认设置、术语表、读音词典和歌曲库完全覆盖本机同名作品（旧配置仍会自动备份）。"}
+      </div>
+      <div className="row" style={{ justifyContent: "flex-end" }}>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn pri" disabled={!file || busy} onClick={go}>{busy ? "导入中…" : "导入"}</button>
+      </div>
+    </Modal>
+  );
+}
+
 export function SeriesPage({ name, tab, setTab, onOpened, onRenamed }: {
   name: string; tab: SeriesTab; setTab: (t: SeriesTab) => void; onOpened: () => void; onRenamed: (to: string) => void;
 }) {
   const s = useStore();
   const [doc, setDoc] = useState<SeriesDoc | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
   const ov = useOpenVideo(onOpened);
   const load = () => api.seriesDoc(name).then(setDoc).catch((e) => s.setError(e.message));
   useEffect(() => { setDoc(null); load(); }, [name, tab]);  // eslint-disable-line react-hooks/exhaustive-deps
@@ -122,6 +183,14 @@ export function SeriesPage({ name, tab, setTab, onOpened, onRenamed }: {
     if (!to || to === name) return;
     try { await api.renameSeries(name, to); s.toast(`已改名为「${to}」，各集的所属作品一起改了`); onRenamed(to); if (s.pid) s.reload(); }
     catch (e) { s.setError((e as Error).message); }
+  };
+  const exportBundle = () => {
+    const a = document.createElement("a");
+    a.href = api.exportSeriesUrl(name);
+    a.download = `${name}.nyaseries.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   };
   const openEp = (pid: string, video: string) => { if (s.pid === pid) onOpened(); else ov.open(video); };
   return (
@@ -133,9 +202,16 @@ export function SeriesPage({ name, tab, setTab, onOpened, onRenamed }: {
         {doc && <span className="chip">{doc.episodes.length} 集</span>}
         {doc && (doc.has_settings ? <span className="chip tpl">有默认设置</span> : <span className="chip">还没有默认设置</span>)}
         <span className="sp" />
+        <button className="btn" title="打包导出默认设置（含样式/版式）、术语表、读音词典与歌曲库，供其他电脑导入" onClick={exportBundle}>导出作品包</button>
+        <button className="btn" title="从其他电脑导出的 .nyaseries.zip 合并或更新本作品" onClick={() => setImporting(true)}>导入更新…</button>
         <button className="btn" onClick={() => setRenaming(name)}>重命名</button>
         <button className="btn pri" disabled={ov.busy} onClick={() => ov.pick(name)}>＋ 加一集</button>
       </div>
+      {importing && <ImportSeriesModal defaultName={name} onClose={() => setImporting(false)} onDone={(to) => {
+        setImporting(false);
+        if (to !== name) onRenamed(to);
+        else load();
+      }} />}
       <div className="tabs" style={{ marginBottom: 14 }}>
         <button className={tab === "eps" ? "on" : ""} onClick={() => setTab("eps")}>各集{doc ? <small>{doc.episodes.length}</small> : null}</button>
         <button className={tab === "settings" ? "on" : ""} onClick={() => setTab("settings")}>默认设置</button>

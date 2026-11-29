@@ -7,18 +7,21 @@
 import asyncio
 import copy
 import hashlib
+import json
 import os
+import re
 import shutil
 import sys
 import threading
 import time
+import tomllib
 from contextlib import asynccontextmanager
 from glob import escape as glob_escape
 from pathlib import Path
 
 import tomli_w
 from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, env, lang
@@ -1159,6 +1162,142 @@ def create_app(token: str | None = None) -> FastAPI:
                 save_json(f, {"entries": [{kk: vv for kk, vv in e.items() if kk in ("lang", "src", "reading", "proper")}
                                           for e in body[k] if (e.get("src") or "").strip() and (e.get("reading") or "").strip()]})
         return series_readings(name)
+
+    _SERIES_BUNDLE_FILES = ("series.toml", "glossary.json", "readings.json", "songs.json")
+
+    @app.get("/api/series/{name}/export")
+    def export_series_bundle(name: str):
+        """导出作品包（.zip）：打包 series.toml / glossary.json / readings.json / songs.json（不含 backup 与 API Key）。"""
+        import io
+        import zipfile
+        from urllib.parse import quote
+
+        sdir = config_mod.series_dir(name)
+        if not sdir.is_dir():
+            raise HTTPException(404, f"没有找到作品「{name}」")
+        buf = io.BytesIO()
+        included = []
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in _SERIES_BUNDLE_FILES:
+                f = sdir / fname
+                if f.is_file():
+                    if fname == "series.toml":
+                        config_mod.upgrade_file(f)
+                    zf.write(f, arcname=fname)
+                    included.append(fname)
+            manifest = {"format": "nyasub-series", "version": 1, "name": name, "files": included, "exported_at": round(time.time(), 3)}
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        safe = re.sub(r'[\\/:*?"<>|]+', "_", name).strip() or "series"
+        fname_hdr = f"attachment; filename=\"series.nyaseries.zip\"; filename*=UTF-8''{quote(f'{safe}.nyaseries.zip')}"
+        return Response(content=buf.getvalue(), media_type="application/zip", headers={"Content-Disposition": fname_hdr})
+
+    @app.post("/api/series/import")
+    def import_series_bundle(body: dict = Body(...)):
+        """导入作品包（base64 .zip）：{"data": "<base64>", "name"?: "目标作品名", "mode": "merge" | "replace"}。"""
+        import base64
+        import io
+        import zipfile
+
+        raw_b64 = (body.get("data") or "").strip()
+        if not raw_b64:
+            raise HTTPException(400, "缺少作品包数据")
+        mode = body.get("mode") if body.get("mode") in ("merge", "replace") else "merge"
+        try:
+            zbytes = base64.b64decode(raw_b64)
+            zf = zipfile.ZipFile(io.BytesIO(zbytes), "r")
+        except Exception as e:
+            raise HTTPException(400, f"不是有效的 zip 作品包：{e}") from e
+
+        with zf:
+            names = set(zf.namelist())
+            manifest = {}
+            if "manifest.json" in names:
+                try:
+                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                except Exception:
+                    manifest = {}
+            target = (body.get("name") or manifest.get("name") or "").strip()
+            if not target or any(c in target for c in '\\/:*?"<>|') or target.startswith("."):
+                raise HTTPException(400, "作品名不能是空的，也不能有 \\ / : * ? \" < > |")
+            found = [f for f in _SERIES_BUNDLE_FILES if f in names]
+            if not found:
+                raise HTTPException(400, "压缩包里没有找到作品文件（series.toml / glossary.json / readings.json / songs.json）")
+
+            sdir = config_mod.series_dir(target)
+            sdir.mkdir(parents=True, exist_ok=True)
+            stats = {"name": target, "mode": mode, "files": [], "terms": 0, "readings": 0, "songs": 0}
+
+            if "series.toml" in names:
+                toml_bytes = zf.read("series.toml")
+                try:
+                    parsed_toml = tomllib.loads(toml_bytes.decode("utf-8"))
+                    config_mod.Config.model_validate(config_mod.merge_layers([parsed_toml]))
+                except Exception as e:
+                    raise HTTPException(400, f"series.toml 校验失败：{e}") from e
+                sf = sdir / "series.toml"
+                if sf.is_file():
+                    config_mod.write_backup(sf, "before-import")
+                sf.write_bytes(toml_bytes)
+                config_mod.upgrade_file(sf)
+                stats["files"].append("series.toml")
+
+            if "glossary.json" in names:
+                gf = sdir / "glossary.json"
+                inc = json.loads(zf.read("glossary.json").decode("utf-8"))
+                if mode == "merge" and gf.is_file():
+                    cur = load_json(gf, {})
+                    if not isinstance(cur, dict):
+                        cur = {}
+                    by_src = {(t.get("src") or "").strip(): dict(t) for t in (cur.get("terms") or []) if isinstance(t, dict) and (t.get("src") or "").strip()}
+                    for t in (inc.get("terms") or []):
+                        if isinstance(t, dict) and (t.get("src") or "").strip():
+                            by_src[(t.get("src") or "").strip()] = dict(t)
+                    merged = {**cur, **{k: v for k, v in inc.items() if k != "terms" and v}, "terms": list(by_src.values())}
+                    save_json(gf, merged)
+                    stats["terms"] = len(merged["terms"])
+                else:
+                    save_json(gf, inc)
+                    stats["terms"] = len(inc.get("terms") or [])
+                stats["files"].append("glossary.json")
+
+            if "readings.json" in names:
+                rf = sdir / "readings.json"
+                inc = json.loads(zf.read("readings.json").decode("utf-8"))
+                inc_entries = [e for e in (inc.get("entries") or []) if isinstance(e, dict) and (e.get("src") or "").strip()]
+                if mode == "merge" and rf.is_file():
+                    cur = load_json(rf, {"entries": []})
+                    by_k = {((e.get("lang") or ""), (e.get("src") or "").strip()): dict(e)
+                            for e in (cur.get("entries") or []) if isinstance(e, dict) and (e.get("src") or "").strip()}
+                    for e in inc_entries:
+                        by_k[((e.get("lang") or ""), (e.get("src") or "").strip())] = dict(e)
+                    merged_r = list(by_k.values())
+                    save_json(rf, {"entries": merged_r})
+                    stats["readings"] = len(merged_r)
+                else:
+                    save_json(rf, {"entries": inc_entries})
+                    stats["readings"] = len(inc_entries)
+                stats["files"].append("readings.json")
+
+            if "songs.json" in names:
+                sf_s = sdir / "songs.json"
+                inc = json.loads(zf.read("songs.json").decode("utf-8"))
+                inc_songs = inc if isinstance(inc, list) else (inc.get("songs") or [])
+                if mode == "merge" and sf_s.is_file():
+                    cur = load_json(sf_s, [])
+                    cur_songs = cur if isinstance(cur, list) else (cur.get("songs") or [])
+                    by_id = {(x.get("id") or x.get("title") or ""): dict(x) for x in cur_songs if isinstance(x, dict) and (x.get("id") or x.get("title"))}
+                    for x in inc_songs:
+                        if isinstance(x, dict) and (x.get("id") or x.get("title")):
+                            by_id[(x.get("id") or x.get("title"))] = dict(x)
+                    merged_s = list(by_id.values())
+                    save_json(sf_s, {"songs": merged_s} if isinstance(inc, dict) else merged_s)
+                    stats["songs"] = len(merged_s)
+                else:
+                    save_json(sf_s, inc)
+                    stats["songs"] = len(inc_songs)
+                stats["files"].append("songs.json")
+
+        return stats
 
     @app.post("/api/series/{name}/rename")
     def rename_series(name: str, body: dict = Body(...)):

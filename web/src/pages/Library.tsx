@@ -5,6 +5,7 @@ import { SetupWizard } from "../components/SetupWizard";
 import { useStore } from "../store";
 import type { ProjectEntry, ProjectSummary, SeriesInfo, TauriGlobal } from "../types";
 import { briefError, langName, STAGE_LBL } from "../util";
+import { ImportSeriesModal } from "./Series";
 
 const tauri = (window as unknown as { __TAURI__?: TauriGlobal }).__TAURI__;
 export const MEDIA_EXTS = ["mp4", "mkv", "ts", "m2ts", "mts", "mov", "webm", "avi", "flv", "wmv", "mp3", "wav", "flac", "m4a", "aac", "ogg"];
@@ -42,6 +43,7 @@ export function LibraryPage({ onOpened, onSeries, onQueue }: { onOpened: () => v
   const [series, setSeries] = useState<SeriesInfo[]>([]);
   const [q, setQ] = useState("");
   const [path, setPath] = useState("");
+  const [importingSeries, setImportingSeries] = useState(false);
   const ov = useOpenVideo(onOpened);
   const load = () => Promise.all([api.projects(), api.series()]).then(([p, sr]) => { setList(p); setSeries(sr); }).catch((e) => s.setError(e.message));
   useEffect(() => { load(); }, []);  // eslint-disable-line react-hooks/exhaustive-deps
@@ -64,9 +66,15 @@ export function LibraryPage({ onOpened, onSeries, onQueue }: { onOpened: () => v
       <div className="row" style={{ marginBottom: 14 }}>
         <h2 style={{ margin: 0 }}>库</h2><span className="dim">{groups.length} 部作品 · {list.length} 集</span><span className="sp" />
         <input className="inp" style={{ width: 220 }} placeholder="搜索作品、集…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <button className="btn" onClick={() => setImportingSeries(true)} title="导入从其他电脑导出的作品包（.nyaseries.zip）">导入作品包…</button>
         <button className="btn" onClick={onQueue} title="一次加入多个文件 / 文件夹，在「任务」里排队处理">批量加入…</button>
         <button className="btn pri" disabled={ov.busy} onClick={() => ov.pick()}>＋ 新建项目</button>
       </div>
+      {importingSeries && <ImportSeriesModal onClose={() => setImportingSeries(false)} onDone={(name) => {
+        setImportingSeries(false);
+        load();
+        onSeries(name);
+      }} />}
       <div className="drop-zone" style={{ padding: 14, marginBottom: 16 }}>
         <span>{tauri ? "把视频 / 音频拖到窗口里新建项目，或者输入路径：" : "输入视频 / 音频文件的路径："}</span>
         <div className="row" style={{ maxWidth: 760, margin: "8px auto 0" }}>
