@@ -1266,19 +1266,31 @@ def test_close_up_blacks_out_excluded_regions(tmp_path):
     assert masked[0, -1].max() < 30 and masked[-1, 0].min() > 200  # 右上角（台标）涂黑，别处不动
 
 
-def test_logo_text_is_not_taken_for_a_caption():
-    """排除区（台标）里读到「新日本風土記 / 富士南麓 鉄道の旅」；人名条那一刻字已经没了，特写里模型照着片名写了「富士南麓」：不能用。
-    本地这块字里本来就有的（真的写着片名的标题）照常用。"""
-    from nyasub.llm.refine import logo_text, read_items
+def test_exclude_region_is_spatial_only_and_keeps_same_text_elsewhere():
+    """排除区只负责过滤该区域内的台标/角标，不按文字内容全局拉黑：
+    画面其他区域出现与角标同名的剧集主标题（「奥出雲」）或包含地名的字时，特写确认照常生效，不能被标成 unverified。"""
+    from nyasub.llm.refine import _apply_frame_groups, read_items
 
     regions = [{"rect": [0.824, 0.025, 0.976, 0.181], "exclude": True}]
-    raw = {"items": [{"text": "新日本風土記 / 富士南麓 鉄道の旅", "kind": "caption", "bbox": [827, 30, 975, 176]},
-                     {"text": "住職 / 遠藤文祥上人", "kind": "caption", "bbox": [772, 272, 878, 741]}]}
-    logo = set()
-    assert [it["text"] for it in read_items(raw, regions, logo)] == ["住職\n遠藤文祥上人"]
-    assert logo_text("富士南麓", "富市柏果町木林满代\n住職\n遠藤文祥上人", logo)
-    assert not logo_text("住職 / 遠藤文祥上人", "住職\n遠藤文祥上人", logo)
-    assert not logo_text("富士南麓 鉄道の旅", "富士南麓鉄道の旅", logo)
+    raw = {"items": [
+        {"text": "新日本風土記 / 奥出雲", "kind": "caption", "bbox": [827, 30, 975, 176]},
+        {"text": "奥出雲", "kind": "caption", "bbox": [758, 325, 876, 887]},
+    ]}
+    # 排除区里的台标被丢弃，但画面右侧的主标题「奥出雲」保留
+    assert [it["text"] for it in read_items(raw, regions)] == ["奥出雲"]
+
+    keep = {
+        "id": "o15", "start": 107.91, "end": 115.21, "text": "奧出雲", "text_local": "奧出雲",
+        "score": 0.875, "vertical": True, "rect": [0.7586, 0.325, 0.8766, 0.8875],
+        "zone": "right", "lines": 1, "pieces": [[0.7625, 0.3306, 0.875, 0.8819, "奧出雲"]],
+    }
+    entries = [(0, "settle", [keep], keep, "奧出雲", "奥出雲", "caption", [0.7586, 0.325, 0.8766, 0.8875], 0.875)]
+    rechecks = {(0, "g", 0): {"text": "奥出雲", "kind": "caption"}}
+    n = {"recheck": 0, "kept_local": 0, "retimed": 0}
+    _apply_frame_groups(entries, {"o15": keep["rect"]}, [], 16 / 9, "", 111.0, n, rechecks, 0)
+    assert keep["text"] == "奥出雲"
+    assert keep["kind"] == "caption"
+    assert not keep.get("unverified")
 
 
 def test_screen_only_narration_without_voice_is_info():

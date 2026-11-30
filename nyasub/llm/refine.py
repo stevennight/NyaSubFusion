@@ -332,9 +332,8 @@ def excluded(b, r):
     return w > 0 and h > 0 and w * h >= 0.5 * _area(b)
 
 
-def read_items(raw, regions, logo=None):
-    """模型读出的字：框换成 0~1，去掉中心落在排除区（台标、角标）里的、空的。
-    logo 给一个 set 的话，排除区里读到的字（台标上的字）放进去，见 logo_text。"""
+def read_items(raw, regions):
+    """模型读出的字：框换成 0~1，去掉中心落在排除区（台标、角标）里的、空的。"""
     out = []
     for x in raw.get("items") or []:
         if not isinstance(x, dict):
@@ -343,18 +342,9 @@ def read_items(raw, regions, logo=None):
         if not b or not norm(text):
             continue
         if any(g.get("exclude") and excluded(b, g["rect"]) for g in regions):
-            if logo is not None:
-                logo.update(n for n in (norm(p) for p in text.split(" / ")) if len(n) >= 2)
             continue
         out.append({"text": text.replace(" / ", "\n"), "kind": x.get("kind"), "box": b})
     return out
-
-
-def logo_text(text, local, logo):
-    """模型给这块字读出来的其实是台标上的字（排除区里读到过的那几个字，比如片名「富士南麓」）、本地这块字里又没有：
-    多半是这一刻这块字已经不在了（或特写里只剩背景），模型照着台标编的，不能用。"""
-    t = norm(text)
-    return len(t) >= 2 and t not in norm(local) and any(t in x or x in t for x in logo)
 
 
 def match_moment(items, visible, mine):
@@ -814,7 +804,7 @@ def _plan_unseen_crops(entries, frame, key, boxes, recheck_jobs, frame_tag):
                 recheck_jobs.append(((frame_tag, "g", ei), p, [local]))
 
 
-def _apply_frame_groups(entries, boxes, short, aspect, video, t, logo, n, rechecks, frame_tag):
+def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, frame_tag):
     """按原顺序把并发特写复核结果写回各组，并做超框补找时间。"""
     from ..sources.ocr import _zone, tight_rect, track_region
 
@@ -822,9 +812,6 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, logo, n, rechec
         g = rechecks.get((frame_tag, "g", ei), {})
         n["recheck"] += bool(g)
         if mode == "unseen":
-            if g.get("text") and logo_text(g["text"], local, logo):
-                log(f"  {keep['id']}：特写读成了台标上的字「{g['text']}」，不用，保持本地结果")
-                g = {}
             if truncated(g.get("text") or "", local):
                 short.append(keep)
                 g = {"kind": g["kind"]} if g.get("kind") else {}
@@ -837,7 +824,7 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, logo, n, rechec
             # 有证据才用：模型整帧读的和本地读的不一样，截特写再读一遍，对着两次读法定（_settle）。
             # 本地有把握的不管模型说是字幕还是背景字都这样定：模型把两行字幕的大块判成背景字时，
             # 走下面那条路会照用特写读的，丢了本地读清楚的「言う時ある」
-            close = g.get("text") if g.get("text") and not logo_text(g["text"], local, logo) else ""
+            close = g.get("text") or ""
             kind = g.get("kind", kind)
             text, sure = _settle(text, close, local, score, keep.get("moving"))
             if not sure:
@@ -845,7 +832,7 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, logo, n, rechec
             elif text == local and _fold(local) != _fold(close):
                 n["kept_local"] += 1
         elif mode == "recheck":
-            if g.get("text") and not logo_text(g["text"], local, logo):
+            if g.get("text"):
                 text = g["text"]
             kind = g.get("kind", kind)
         if truncated(text, local):  # 这一帧字还没出全（逐字出现的字幕）：换一帧再问
@@ -958,7 +945,6 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
     from ..sources import media
     from .client import FatalLLMError
 
-    logo = set()  # 排除区（台标）里读到过的字，见 logo_text
     for ci in range(0, len(times), chunk):
         part = times[ci:ci + chunk]
         got = media.grab_frames(str(video), part, frame_dir, width=W, exact=True, quality=2)
@@ -1003,7 +989,7 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
                 items = None
             else:
                 try:
-                    items = read_items(raw, regions, logo)
+                    items = read_items(raw, regions)
                 except (Cancelled, FatalLLMError):
                     raise
                 except Exception as ex:
@@ -1038,7 +1024,7 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
         # 阶段 4：严格按原时间顺序写回特写结果、补出漏检与重找时间
         for ti, t, frame, key, boxes, g_entries, m_cands in plans:
             check_cancel()
-            _apply_frame_groups(g_entries, boxes, short, aspect, video, t, logo, n, rechecks, ti)
+            _apply_frame_groups(g_entries, boxes, short, aspect, video, t, n, rechecks, ti)
             _apply_frame_misses(frame, key, m_cands, events, gone, added, aspect, video, workdir, t, n, rechecks, ti,
                                 skip_small_scene=skip_small_scene)
         progress(ci + len(part), len(times), "复核")
