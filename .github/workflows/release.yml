@@ -101,7 +101,7 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             uv_extras: --extra asr --extra ocr --extra lang --extra server --extra mlx --group packaging
-            tauri_args: --config src-tauri/tauri.macos.conf.json --bundles dmg
+            tauri_args: --config src-tauri/tauri.macos.conf.json --bundles app
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -193,7 +193,15 @@ jobs:
               one '*-setup.exe' "NyaSubFusion_${VERSION}_windows_x64-setup.exe"
               ;;
             macos_arm64)
-              one '*.dmg' "NyaSubFusion_${VERSION}_macos_arm64.dmg"
+              app="$(find "$bundle/macos" -maxdepth 1 -type d -name '*.app')"
+              test "$(printf '%s\n' "$app" | grep -c .)" -eq 1 || { echo "expected one .app in $bundle/macos, found: $app" >&2; exit 1; }
+              codesign --force --deep --sign - "$app"
+              codesign --verify --deep --strict --verbose=2 "$app"
+              stage="$(mktemp -d)"
+              cp -R "$app" "$stage/"
+              ln -s /Applications "$stage/Applications"
+              hdiutil create -volname "NyaSubFusion" -srcfolder "$stage" -ov -format UDZO "dist/NyaSubFusion_${VERSION}_macos_arm64.dmg"
+              rm -rf "$stage"
               ;;
           esac
           ls -lh dist
