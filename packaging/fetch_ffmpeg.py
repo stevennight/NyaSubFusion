@@ -90,40 +90,50 @@ def _bundle_macos_dylibs(bin_dir: Path, roots: list[Path]):
             subprocess.run(["codesign", "--force", "--sign", "-", str(cur)], check=True, capture_output=True)
 
 
-def _fetch_macos():
+def _verify_macos(bin_dir: Path):
+    ff = bin_dir / "ffmpeg"
+    fp = bin_dir / "ffprobe"
+    if not ff.exists() or not fp.exists():
+        raise SystemExit(f"缓存的 macOS ffmpeg 不完整：{bin_dir}")
+    dec = subprocess.run([str(ff), "-hide_banner", "-decoders"], capture_output=True, text=True, check=True).stdout
+    enc = subprocess.run([str(ff), "-hide_banner", "-encoders"], capture_output=True, text=True, check=True).stdout
+    flt = subprocess.run([str(ff), "-hide_banner", "-filters"], capture_output=True, text=True, check=True).stdout
+    missing = []
+    if "h264_videotoolbox" not in enc or "hevc_videotoolbox" not in enc:
+        missing.append("VideoToolbox 硬件编码器")
+    if "subtitles" not in flt:
+        missing.append("libass (subtitles 滤镜)")
+    if "libaribcaption" not in dec:
+        missing.append("libaribcaption (ARIB 广播字幕解码器)")
+    if missing:
+        raise SystemExit("当前 ffmpeg 缺少必需能力：" + "、".join(missing))
+    dylibs = sum(1 for p in bin_dir.iterdir() if p.suffix == ".dylib")
+    print(f"macOS ffmpeg 已就绪：{bin_dir}（含 {dylibs} 个附属 dylib）")
+
+
+def _fetch_macos(verify_only: bool = False):
     bin_dir = OUT / "bin"
+    if verify_only:
+        return _verify_macos(bin_dir)
     shutil.rmtree(bin_dir, ignore_errors=True)
     bin_dir.mkdir(parents=True)
     copied = []
     for tool in ("ffmpeg", "ffprobe"):
         src = shutil.which(tool) or next((str(p) for p in (Path("/opt/homebrew/bin") / tool, Path("/usr/local/bin") / tool) if p.exists()), None)
         if not src:
-            raise SystemExit(f"找不到 {tool}，请先安装（例如 brew install ffmpeg）")
+            raise SystemExit(f"找不到 {tool}，请先安装（例如运行 packaging/build_ffmpeg_macos.sh）")
         dst = bin_dir / tool
         shutil.copy2(src, dst)
         dst.chmod(dst.stat().st_mode | 0o755)
         copied.append(dst)
     _bundle_macos_dylibs(bin_dir, copied)
-    ff = str(bin_dir / "ffmpeg")
-    dec = subprocess.run([ff, "-hide_banner", "-decoders"], capture_output=True, text=True).stdout
-    enc = subprocess.run([ff, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
-    flt = subprocess.run([ff, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
-    missing = []
-    if "h264_videotoolbox" not in enc or "hevc_videotoolbox" not in enc:
-        missing.append("VideoToolbox 硬件编码器")
-    if "subtitles" not in flt:
-        missing.append("libass (subtitles 滤镜)")
-    if missing:
-        raise SystemExit("当前 ffmpeg 缺少必需能力：" + "、".join(missing))
-    if "libaribcaption" not in dec:
-        print("警告：当前 ffmpeg 未编译 libaribcaption（日本广播 ARIB 字幕将不可用，普通字幕/压制不受影响）")
-    dylibs = sum(1 for p in bin_dir.iterdir() if p.suffix == ".dylib")
-    print(f"macOS ffmpeg 已就绪：{bin_dir}（含 {dylibs} 个附属 dylib）")
+    _verify_macos(bin_dir)
 
 
 def main():
+    verify_only = "--verify-only" in sys.argv[1:]
     if sys.platform == "darwin":
-        return _fetch_macos()
+        return _fetch_macos(verify_only=verify_only)
     OUT.mkdir(parents=True, exist_ok=True)
     zpath = OUT / f"{ASSET}.zip"
     if not zpath.exists():
