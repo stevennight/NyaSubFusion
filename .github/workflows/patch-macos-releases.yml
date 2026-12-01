@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tags:
-        description: "Optional space-separated tags override (empty = all 18 v0.6.0-v0.9.3)"
+        description: "Optional space-separated tags override (empty = all releases with macos_arm64.dmg)"
         required: false
         default: ""
 
@@ -17,11 +17,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-ffmpeg:
-    name: Build macOS ffmpeg (libaribcaption)
+  patch:
+    name: Patch macOS DMGs (libaribcaption + codesign)
     runs-on: macos-latest
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -52,44 +52,11 @@ jobs:
             python3 packaging/fetch_ffmpeg.py
           fi
 
-      - name: Upload bundled ffmpeg
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: macos-ffmpeg-bin
-          path: build/ffmpeg/bin
-          retention-days: 1
-          if-no-files-found: error
-
-  patch:
-    name: Patch ${{ matrix.shard }}
-    needs: build-ffmpeg
-    runs-on: macos-latest
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: v0.8.0-v0.9.3
-            tags: "v0.9.3 v0.9.2 v0.9.1 v0.9.0 v0.8.1 v0.8.0"
-          - shard: v0.6.6-v0.7.3
-            tags: "v0.7.3 v0.7.2 v0.7.1 v0.7.0 v0.6.7 v0.6.6"
-          - shard: v0.6.0-v0.6.5
-            tags: "v0.6.5 v0.6.4 v0.6.3 v0.6.2 v0.6.1 v0.6.0"
-    steps:
-      - name: Download bundled ffmpeg
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          name: macos-ffmpeg-bin
-          path: build/ffmpeg/bin
-
       - name: Patch and re-upload macOS DMGs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           OVERRIDE_TAGS: ${{ inputs.tags }}
-          SHARD_TAGS: ${{ matrix.tags }}
-          SHARD_NAME: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           FF_BIN_DIR="$PWD/build/ffmpeg/bin"
@@ -97,14 +64,19 @@ jobs:
           "$FF_BIN_DIR/ffmpeg" -hide_banner -decoders | grep -q "libaribcaption"
 
           if [ -n "$OVERRIDE_TAGS" ]; then
-            if [ "$SHARD_NAME" != "v0.8.0-v0.9.3" ]; then
-              echo "Skipping shard $SHARD_NAME because custom tags override is set."
-              exit 0
-            fi
             TAGS="$OVERRIDE_TAGS"
           else
-            TAGS="$SHARD_TAGS"
+            TAGS="$(gh api --paginate "repos/${REPO}/releases" \
+              --jq '.[] | select(any(.assets[]; .name | endswith("_macos_arm64.dmg"))) | .tag_name')"
           fi
+
+          if [ -z "$TAGS" ]; then
+            echo "No releases to patch."
+            exit 0
+          fi
+
+          echo "Releases to patch:"
+          printf '  %s\n' $TAGS
 
           for tag in $TAGS; do
             echo ""
