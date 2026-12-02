@@ -87,10 +87,34 @@ def test_split_two_speakers_by_speech_timing():
         ("c470", 3111.6, 3114.045, "（取材者）百姓たちが作り上げた野菜。"), ("c470b", 3114.045, 3115.0, "そう　農家が。")]
     assert out[1]["split_from"] == "c470" and "voices" not in out[0]
     assert out[2]["id"] == "c471" and out[2]["text"] == "雪菜の歴史は\n江戸時代中ごろに遡ります。"  # 一个人的折行不拆
-    # 没有语音识别：按字数估；太短拆不开的保持原样
+    # 没有语音识别：按字数估；太短拆不开的保持原样，且保留 voices 供下游标记换人
     est = split_speakers([dict(subs[0])], [])
     assert est[1]["start"] == round(3111.6 + 3.4 * 15 / 20, 3)  # 按规范化后的字数（不算括号、标点）：15 / 20
-    assert len(split_speakers([dict(subs[0], end=3112.3)], [])) == 1
+    unsplit = split_speakers([dict(subs[0], end=3112.3)], [])
+    assert len(unsplit) == 1 and unsplit[0]["voices"] == [0, 1]
+
+
+def test_split_speakers_segment_asr_and_short_reply_clamp():
+    """云端 ASR 只有段级时间（无 words）也能对上开口时刻；长句 + 短应答总时长足够时钳制保底，不整条放弃拆分。"""
+    from nyasub.fusion.speakers import MIN_PART, split_speakers
+
+    c59 = {"id": "c59", "start": 322.834, "end": 327.501,
+           "text": "５か月かな…。\n５か月？\n５か月ぐらいですね。\nへえ〜。", "voices": [0, 1, 2, 3]}
+    # 无 ASR：第 4 段按字数只分到 0.491s，钳制到 0.5s 后 4 段都能拆开
+    out_no_asr = split_speakers([c59], [])
+    assert [c["id"] for c in out_no_asr] == ["c59", "c59b", "c59c", "c59d"]
+    assert all(c["end"] - c["start"] >= MIN_PART - 1e-6 for c in out_no_asr)
+
+    # 段级 ASR（无 words）：应精准落到各段起点附近
+    segs = [
+        {"start": 319.18, "end": 323.70, "text": "これはまだ何ヶ月かしら？5ヶ月かな、6ヶ月？5ヶ月…"},
+        {"start": 323.74, "end": 326.00, "text": "5ヶ月、5ヶ月ぐらいですね。"},
+        {"start": 326.00, "end": 326.25, "text": "へえー。"},
+    ]
+    out_asr = split_speakers([c59], segs)
+    assert [c["id"] for c in out_asr] == ["c59", "c59b", "c59c", "c59d"]
+    assert out_asr[3]["start"] == 326.0
+    assert all(c["end"] - c["start"] >= MIN_PART - 1e-6 for c in out_asr)
 
 
 def test_model_judges_unsure_items():

@@ -119,6 +119,22 @@ def test_fuse_dup_needs_most_of_the_text():
     assert not title.get("dup_of")
     assert [(it["id"], it["src"]) for it in out2["items"] if it["id"] == "o2134"] == [("o2134", "info")]
 
+    # A 说一句（底部居中画面字）后 B 紧接着复述 / 反问（广播字幕），尾韵重叠但起止错开：不硬去重，交给 organize
+    subs_echo = [
+        {"id": "c63", "start": 336.07, "end": 338.50, "text": "孫も　いっしょですね。"},
+        {"id": "c64", "start": 343.33, "end": 346.50, "text": "（千代子）もうちょっと太るといいけど。"},
+        {"id": "c70", "start": 400.0, "end": 402.5, "text": "もうちょっと太るといいけど？"},
+    ]
+    ocr_echo = [
+        _ocr("o44", 334.71, 337.21, "孫もいっしょや"),
+        _ocr("o47", 341.81, 345.31, "もうちょっと太るといいけどな"),
+        _ocr("o70", 400.0, 402.5, "もうちょっと太るといいけどな"),
+    ]
+    out3 = fuse(subs_echo, ocr_echo, [], FUSION, ja, 3600)
+    kept3 = {it["id"] for it in out3["items"]}
+    assert {"o44", "o47", "o70"} <= kept3
+    assert all(not e.get("dup_of") for e in ocr_echo)
+
 
 def test_fuse_keeps_speech_when_screen_only_quotes_a_few_words():
     """没有字幕的预告：旁白一整句，画面上只打出其中两三个字（「伝統工芸」「建築」）。这句话单独成条、那几个字按重复去掉，

@@ -348,6 +348,16 @@ def _drop_misread(ocr_events, pack, gap=0.5):
             e["dropped"] = "dup_vlm"
 
 
+def _staggered(a, b, shift=0.8):
+    """两条时间前后错开（头尾朝同一方向偏移、互不包含，且中点相差至少 shift 秒）：
+    典型场景是 A 说一句（画面字）后 B 紧接着复述 / 反问（广播字幕），尾韵重叠但不是同一句话。"""
+    ds, de = a["start"] - b["start"], a["end"] - b["end"]
+    if ds * de <= 0:  # 一条包住另一条：属于同一次出现
+        return False
+    mid_diff = abs((a["start"] + a["end"]) - (b["start"] + b["end"])) / 2
+    return mid_diff >= shift
+
+
 def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     """m 是 FusionCfg 的 dict，pack 是源语言的语言包。"""
     dup_th, asr_th = m["dup_similarity"], m["asr_match_similarity"]
@@ -369,19 +379,24 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         e.pop("dup_of", None)
         hit, _ = _concat(subs, e["start"], e["end"], slack=1.0)
         # 对得上的字幕得和画面字同时在屏幕上：前后差一点、只是靠时间余量带进来的（画面字消失后才说的
-        # “失敗しない清志さんも…”）不算，否则“私 失敗しないので”会因为共用一个短语被当成重复去掉
-        near = [c for c in hit if overlap(e["start"], e["end"], c["start"], c["end"]) >= 0.3]
+        # “失敗しない清志さんも…”）不算；底部居中台词与字幕前后错开（A 说完 B 紧接着复述 / 反问，
+        # 仅尾韵重叠）也不在这里硬去重，放行交给 organize 大模型结合上下文与说话人判断。
+        bc = _bottom_center(e)
+        near = [c for c in hit if overlap(e["start"], e["end"], c["start"], c["end"]) >= 0.3
+                and not (bc and _staggered(e, c))]
         best = max((sim(e["text"], c["text"]) for c in near), default=0)
         said = "\n".join(c["text"] for c in near)
+        q_e = "?" in e["text"] or "？" in e["text"]
         # 硬去重边界：
         # - 长句（>= 6 字）：按 _mostly_said 判断整句重复（省掉大量一字不差的重复台词）；
+        #   底部居中台词还要求问号一致（陈述与反问不硬去重）；
         # - 短句（< 6 字，如一问一答「（取材者）全部？」vs「全部」、角落地名/人名卡「新潟港」「ラナさん」）：
         #   必须与某条字幕整条几乎完全一致且问号一致才硬去重，否则放行交给 organize 大模型按语义判断。
         if len(norm(e["text"])) >= 6:
-            is_dup = bool(near and (best >= dup_th or sim(e["text"], said) >= dup_th)
-                          and _mostly_said(e["text"], said, strict=not _bottom_center(e)))
+            q_ok = (not bc) or any(("?" in c["text"] or "？" in c["text"]) == q_e for c in near)
+            is_dup = bool(near and q_ok and (best >= dup_th or sim(e["text"], said) >= dup_th)
+                          and _mostly_said(e["text"], said, strict=not bc))
         else:
-            q_e = "?" in e["text"] or "？" in e["text"]
             is_dup = any(full_sim(e["text"], c["text"]) >= dup_th and ("?" in c["text"] or "？" in c["text"]) == q_e
                          for c in near)
         if is_dup:

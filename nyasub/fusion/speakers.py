@@ -8,14 +8,23 @@ MIN_PART = 0.5  # 拆出来的每条至少显示这么久
 
 
 def _heard(segs, t0, t1):
-    """这段时间里语音识别听到的字：[(规范化后的字, 开始时间)]。"""
+    """这段时间里语音识别听到的字：[(规范化后的字, 开始时间)]。
+    有逐词时间戳（本机 Whisper）就用词时间；只有段级时间戳（云端 ASR / 强制对齐）时把整段字均匀摊在段内。"""
     out = []
     for s in segs:
         if s["end"] < t0 or s["start"] > t1:
             continue
-        for w in s.get("words") or []:
-            if t0 <= w["s"] <= t1:
-                out += [(ch, w["s"]) for ch in norm(w["w"])]
+        words = s.get("words") or []
+        if words:
+            for w in words:
+                if t0 <= w["s"] <= t1:
+                    out += [(ch, w["s"]) for ch in norm(w["w"])]
+        elif (n := norm(s.get("text", ""))) and s["end"] > s["start"]:
+            dur = s["end"] - s["start"]
+            for k, ch in enumerate(n):
+                t = round(s["start"] + dur * k / len(n), 3)
+                if t0 <= t <= t1:
+                    out.append((ch, t))
     return out
 
 
@@ -24,6 +33,8 @@ def speech_starts(parts, start, end, segs):
     heard = _heard(segs, start - 1.0, end + 1.0)
     text = "".join(ch for ch, _ in heard)
     total = sum(len(norm(p)) for p in parts) or 1
+    n_parts = len(parts)
+    can_fit = (end - start) >= n_parts * MIN_PART
 
     def find(n, pos):
         """n 在听到的字里（pos 以后）第一次连着对上两个字以上的地方：(在 text 里的位置, 对上的长度)；没有返回 None。
@@ -36,15 +47,19 @@ def speech_starts(parts, start, end, segs):
 
     first = find(norm(parts[0]), 0)
     out, done, pos, matched = [start], len(norm(parts[0])), (first[0] + first[1]) if first else 0, 0
-    for p in parts[1:]:
+    for idx, p in enumerate(parts[1:], start=1):
         t, n = None, norm(p)
         hit = find(n, pos)
         if hit:
             t, pos = heard[hit[0]][1], hit[0] + hit[1]
-        if t is None or not (out[-1] + MIN_PART <= t <= end - MIN_PART):  # 对不上：按字数估
-            t = start + (end - start) * done / total
-        else:
+        lo = out[-1] + MIN_PART
+        hi = end - (n_parts - idx) * MIN_PART
+        if t is not None and lo <= t <= hi:
             matched += 1
+        else:  # 对不上或超出可用窗口：按字数估；总时长够拆时钳制进 [lo, hi]，避免短应答差几毫秒拖垮整条拆分
+            t = start + (end - start) * done / total
+            if can_fit:
+                t = min(max(t, lo), hi)
         out.append(round(t, 3))
         done += len(n)
     return out, matched
@@ -52,7 +67,7 @@ def speech_starts(parts, start, end, segs):
 
 def split_speakers(subs, segs):
     """带 voices（各行是谁说的）且不止一个人的字幕，拆成各自独立的字幕：c470 → c470、c470b。
-    拆不开（时间太短，每条不够 MIN_PART 秒）的保持原样。"""
+    拆不开（总时长连每条 MIN_PART 秒都凑不够）的保持原样，并保留 voices 供下游标记换人。"""
     out = []
     for c in subs:
         vs, lines = c.get("voices"), c["text"].split("\n")
@@ -68,8 +83,8 @@ def split_speakers(subs, segs):
             cur = v
         starts, _ = speech_starts(parts, c["start"], c["end"], segs or [])
         ends = starts[1:] + [c["end"]]
-        if any(b - a < MIN_PART for a, b in zip(starts, ends)):
-            out.append({k: v for k, v in c.items() if k not in ("voices", "speaker_check")})
+        if any(b - a < MIN_PART - 1e-6 for a, b in zip(starts, ends)):
+            out.append({k: v for k, v in c.items() if k != "speaker_check"})
             continue
         base = {k: v for k, v in c.items() if k not in ("voices", "speaker_check", "id", "start", "end", "text")}
         for k, (p, a, b) in enumerate(zip(parts, starts, ends)):
