@@ -365,3 +365,34 @@ def test_two_pass_anomaly_refinement_preserves_normal_and_fixes_stretched():
     # 句 1 收回到真实位置（结束 < 3.0s），不再拉到 9.0s；句 2 回到真实位置（3.0s..3.6s）
     assert p2[1][-1][1] * 0.02 < 3.0
     assert 2.8 <= p2[2][0][0] * 0.02 <= 3.3 and p2[2][-1][1] * 0.02 <= 4.0
+
+
+def test_silence_gate_prevents_teleport_into_non_vocal_noise():
+    """无人声静音门控：当纯底噪/打铁段（-50dB）出现伪音素峰、而真实人声（-20dB）在 8 秒后时，
+    静音门控只惩罚远离人声的静音帧的非 blank 发射，把对齐稳稳锁回真实人声段且不影响有声帧。"""
+    T, V = 500, 10  # 10.0s @ 0.02s/frame
+    lp = np.full((T, V), -6.0, dtype=np.float32)
+    lp[:, 0] = -0.05
+    # 伪峰落在 1.0s..1.4s（frames 50..70，无人声 -52dB），略强于 8.0s..8.4s 的真实人声（frames 400..420，-20dB）
+    for k, tok in enumerate([1, 2, 3, 4]):
+        lp[50 + k * 4: 53 + k * 4, tok] = -0.1
+        lp[400 + k * 4: 403 + k * 4, tok] = -0.5
+
+    db = [-52.0] * 200  # 10.0s @ 50ms/hop
+    for f in range(156, 174):  # 7.8s..8.7s 有真实人声
+        db[f] = -20.0
+    w = _FakeWav(db, floor=-58.0)
+
+    # 无门控会被吸到 1.0s 伪峰
+    sp_raw = forced_align.ctc_viterbi_align(lp, [1, 2, 3, 4], blank=0)
+    assert sp_raw[0][0] < 100
+
+    # 加静音门控后锁到 8.0s 真实人声，且有声帧 log_probs 零改动
+    gated = forced_align._apply_silence_gate(lp, w, actual_start=0.0, frame_dur=0.02, blank_id=0)
+    assert np.array_equal(gated[400:420], lp[400:420])
+    sp_gated = forced_align.ctc_viterbi_align(gated, [1, 2, 3, 4], blank=0)
+    assert 398 <= sp_gated[0][0] <= 405
+
+    # 异常压扁检测：10 个音素被压进 0.16s（< 0.025s/音素）应触发，正常 1.0s 不触发
+    assert forced_align._is_crushed_seg([(i, i + 1, -2.0) for i in range(10)], frame_dur=0.02)
+    assert not forced_align._is_crushed_seg([(i * 5, i * 5 + 3, -1.0) for i in range(10)], frame_dur=0.02)

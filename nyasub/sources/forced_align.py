@@ -25,7 +25,7 @@ MODEL_FILE = "onnx/model_int8.onnx"
 VOCAB_FILE = "vocab.json"
 TARGET_SR = 16000
 CHUNK_SECONDS = 30
-FORCED_ALIGN_V = 4  # v4：按上传音频块真实边界整块联合 CTC 对齐（彻底摆脱大模型估时漂移）
+FORCED_ALIGN_V = 5  # v5：人声静音门控 + 宽软时间带先验 + 异常压扁检测（杜绝跨段瞬移进底噪/纯音乐）
 
 _SESSION_CACHE: dict[tuple[str, str], tuple] = {}
 _MUSIC_RE = re.compile(r"^[♪♬♫♩\s]+|[♪♬♫♩\s]+$")
@@ -448,6 +448,42 @@ def _span_stats(valid: list[tuple[int, int, float]], frame_dur: float) -> tuple[
     return dur, max_gap, avg_lp
 
 
+def _apply_silence_gate(
+    log_probs: np.ndarray,
+    w,
+    actual_start: float,
+    frame_dur: float,
+    blank_id: int,
+    penalty: float = 3.5,
+) -> np.ndarray:
+    """在 CTC Viterbi 解码前，对明显无人声的静音/纯底噪帧给非 blank 字符态施加温和惩罚。
+    每帧取前后 ±100ms 局部最大分贝（保护词首/词尾轻辅音与弱气声），仅对深处静音/纯音乐/环境噪区的帧生效，
+    有真实人声的帧 0 惩罚，彻底杜绝 CTC 把台词瞬移停靠在无人声段。"""
+    from .asr_api import HOP
+
+    if penalty <= 0 or len(log_probs) == 0 or w is None or len(w.db) < 4:
+        return log_probs
+    p98 = float(np.percentile(w.db, 98))
+    sil_thr = min(max(-46.0, float(w.floor) + 9.0), p98 - 18.0)
+    T = len(log_probs)
+    times = actual_start + (np.arange(T, dtype=np.float32) + np.float32(0.5)) * np.float32(frame_dur)
+    hop_idx = np.clip(np.rint(times / np.float32(HOP)).astype(np.int32), 0, len(w.db) - 1)
+    # ±2 hop (±100ms) 局部最大 dB，避免误伤句首/句尾轻音
+    n_db = len(w.db)
+    local_max = w.db[hop_idx].copy()
+    for d in (-2, -1, 1, 2):
+        idx = np.clip(hop_idx + d, 0, n_db - 1)
+        np.maximum(local_max, w.db[idx], out=local_max)
+    silent = local_max < sil_thr
+    if not np.any(silent):
+        return log_probs
+    gated = log_probs.copy()
+    pen = np.float32(penalty)
+    gated[silent, :] -= pen
+    gated[silent, blank_id] += pen
+    return gated
+
+
 def _is_stretched_seg(valid: list[tuple[int, int, float]], frame_dur: float) -> bool:
     """判断单句是否发生异常拉长（多人重叠/杂音把句尾或句首音素拽到几秒外，正常慢语速/带停顿句子不会触发）。"""
     if len(valid) < 4:
@@ -455,6 +491,14 @@ def _is_stretched_seg(valid: list[tuple[int, int, float]], frame_dur: float) -> 
     dur, max_gap, _ = _span_stats(valid, frame_dur)
     n = len(valid)
     return (max_gap >= 2.0 and dur > max(4.5, n * 0.20)) or dur > max(6.0, n * 0.30)
+
+
+def _is_crushed_seg(valid: list[tuple[int, int, float]], frame_dur: float) -> bool:
+    """判断单句是否被前序串位多米诺压扁（例如 8+ 音素被挤进极短时间里，物理上不可能这么快说出）。"""
+    if len(valid) < 8:
+        return False
+    dur, _, avg_lp = _span_stats(valid, frame_dur)
+    return dur < len(valid) * 0.025 or (dur < len(valid) * 0.035 and avg_lp < -4.0)
 
 
 def _refine_anomalous_runs(
@@ -480,7 +524,7 @@ def _refine_anomalous_runs(
             v = [sp for sp in spans[a_i:b_i] if sp[0] >= 0]
             trimmed.append(_trim_outlier_spans(v, frame_dur) if v else [])
 
-    stretched = [_is_stretched_seg(v, frame_dur) for v in trimmed]
+    stretched = [_is_stretched_seg(v, frame_dur) or _is_crushed_seg(v, frame_dur) for v in trimmed]
     if not any(stretched):
         return trimmed, 0
 
@@ -603,6 +647,9 @@ def align_segments(
     if len(log_probs) == 0:
         return segs
 
+    w = Wav(wav_path)
+    log_probs = _apply_silence_gate(log_probs, w, actual_start, frame_dur, blank_id)
+
     out = [dict(s) for s in segs]
     aligned_n = 0
 
@@ -643,16 +690,35 @@ def align_segments(
 
         flat_tokens: list[int] = []
         ranges: list[tuple[int, int, int]] = []
+        token_bounds: list[tuple[int, int]] = []
+        win_len = f1 - f0
+        bounds_ok = True
         for idx in g:
             toks = text_to_tokens(_get_text(out[idx]), language, vocab)
             a_i = len(flat_tokens)
             flat_tokens.extend(toks)
             ranges.append((idx, a_i, len(flat_tokens)))
+            s_rel = out[idx]["start"] - offset
+            e_rel = out[idx]["end"] - offset
+            if e_rel <= s_rel or e_rel < lo - 30.0 or s_rel > hi + 30.0:
+                bounds_ok = False
+            lf = max(0, min(win_len - 1, int((s_rel - lo) / frame_dur)))
+            hf = max(lf, min(win_len - 1, int((e_rel - lo) / frame_dur)))
+            token_bounds.extend([(lf, hf)] * len(toks))
 
-        if not flat_tokens or f1 - f0 < len(flat_tokens):
+        if not flat_tokens or win_len < len(flat_tokens):
             continue
 
-        spans = ctc_viterbi_align(log_probs[f0:f1], flat_tokens, blank=blank_id)
+        spans = ctc_viterbi_align(
+            log_probs[f0:f1],
+            flat_tokens,
+            blank=blank_id,
+            token_bounds=token_bounds if bounds_ok else None,
+            frame_dur=frame_dur,
+            band_margin_s=12.0,
+            band_slope=0.25,
+            band_cap=2.0,
+        )
         if not spans:
             continue
 
@@ -673,7 +739,6 @@ def align_segments(
 
     for s in out:
         s.pop("_chunk", None)
-    w = Wav(wav_path)
     out = refine_with_vocal_envelope(out, w, offset=offset)
     log(f"强制对齐完成：{aligned_n}/{len(out)} 段已卡准物理声学时间")
     return out
