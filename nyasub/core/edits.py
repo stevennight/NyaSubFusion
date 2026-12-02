@@ -131,10 +131,21 @@ def _merge(cues, op):
     return [head if c["id"] == group[0]["id"] else c for c in cues if c["id"] not in rest]
 
 
-def _insert(cues, op, src_lang):
+def _effective_sources(cue, fields):
+    f = fields.get(cue["id"]) or {}
+    if f.get("delete"):
+        return ()
+    return f["sources"] if "sources" in f else cue.get("sources", ())
+
+
+def _insert(cues, op, src_lang, fields=None):
     # 恢复的画面字：重新翻译后这条画面字已经用进了字幕（融合规则改好了），就不再另外插一条，免得同一块字出现两次。
+    # 已标记删除的条目不参与去重（删掉之前恢复出来的 u* 后，再点恢复应正常生效）；
     # keep：新建的时候来源就已经用在别的字幕里了（用户特意另建一条），照样插
-    if op.get("sources") and not op.get("keep") and any(set(op["sources"]) & set(c.get("sources", [])) for c in cues):
+    fields = fields or {}
+    if op.get("sources") and not op.get("keep") and any(
+        set(op["sources"]) & set(_effective_sources(c, fields)) for c in cues
+    ):
         return cues
     cid = op["id"]
     used = {c["id"] for c in cues}
@@ -163,7 +174,7 @@ def apply(cues, edits, src_lang=None):
         elif op.get("op") == "merge":
             out = _merge(out, op)
         elif op.get("op") == "insert":
-            out = _insert(out, op, src_lang or (cues[0]["orig"]["lang"] if cues else ""))
+            out = _insert(out, op, src_lang or (cues[0]["orig"]["lang"] if cues else ""), e["cues"])
     out = _fields(out, e["cues"])
     return sorted(out, key=lambda c: (c["start"], c["end"]))
 

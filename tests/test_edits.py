@@ -61,6 +61,25 @@ def test_restored_caption_skipped_once_translation_uses_it():
     assert [c["id"] for c in edits.apply([other], {"ops": [op]}, "ja")] == ["q9", "u1"]  # 还没用上：照常恢复
 
 
+def test_restore_after_deleting_previous_restore():
+    """恢复画面字 u2 后删掉它，再点恢复生成 u3 时，已删除的 u2 不应挡住 u3；后续重复的 u4 仍会被 u3 去重。"""
+    base = _cues()
+    mk = lambda cid: {"op": "insert", "id": cid, "start": 158.21, "end": 160.41, "type": "dialogue",
+                      "orig": "小山になってまして", "tr": {"zh-Hans": "成了个小山包"}, "sources": ["o23"], "onscreen": True}
+    e = {"cues": {"u2": {"delete": True}}, "ops": [mk("u2"), mk("u3"), mk("u4")]}
+    out = edits.apply(base, e, "ja")
+    assert [c["id"] for c in out] == ["q1", "q2", "u3"]
+
+    # 拆分后两段都删掉，再恢复同一来源也应生效
+    split_op = {"op": "split", "id": "u2", "at": 159.0, "orig": ["小山に", "なってまして"],
+                "tr": {"zh-Hans": ["成了个", "小山包"]}}
+    e2 = {"cues": {"u2a": {"delete": True}, "u2b": {"delete": True}}, "ops": [mk("u2"), split_op, mk("u3")]}
+    assert [c["id"] for c in edits.apply(base, e2, "ja")] == ["q1", "q2", "u3"]
+    # 只删掉其中一段时，另一段仍在用 o23，不应重复插入
+    e3 = {"cues": {"u2a": {"delete": True}}, "ops": [mk("u2"), split_op, mk("u3")]}
+    assert [c["id"] for c in edits.apply(base, e3, "ja")] == ["q1", "q2", "u2b"]
+
+
 def test_concurrent_add_insert_op_unique_ids(tmp_path):
     """多线程并发新建字幕时，add_insert_op 锁内分配 id 并原子写入，不撞号、不丢数据。"""
     from concurrent.futures import ThreadPoolExecutor
