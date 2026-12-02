@@ -396,3 +396,11 @@ def test_silence_gate_prevents_teleport_into_non_vocal_noise():
     # 异常压扁检测：10 个音素被压进 0.16s（< 0.025s/音素）应触发，正常 1.0s 不触发
     assert forced_align._is_crushed_seg([(i, i + 1, -2.0) for i in range(10)], frame_dur=0.02)
     assert not forced_align._is_crushed_seg([(i * 5, i * 5 + 3, -1.0) for i in range(10)], frame_dur=0.02)
+
+    # 低置信拒收兜底：高置信大跳保留；低置信掉进静音 / 低置信跨 20s 乱跳 / 低置信压扁拒收
+    good_spans = [(i * 5, i * 5 + 3, -0.5) for i in range(10)]
+    bad_spans = [(i * 5, i * 5 + 3, -5.0) for i in range(10)]
+    assert not forced_align._is_bad_alignment(good_spans, 1.0, 2.0, 40.0, 42.0, 0.02, w=w)  # 高置信不误拒
+    assert forced_align._is_bad_alignment(bad_spans, 1.0, 2.0, 1.0, 2.0, 0.02, w=w)         # 低置信落入纯静音区
+    assert forced_align._is_bad_alignment(bad_spans, 8.0, 8.6, 40.0, 42.0, 0.02, w=w)       # 低置信跨 >20s 大跳
+    assert not forced_align._is_bad_alignment(bad_spans, 8.0, 8.6, 8.0, 8.6, 0.02, w=w)     # 在真实人声区附近不误拒

@@ -448,6 +448,11 @@ def _span_stats(valid: list[tuple[int, int, float]], frame_dur: float) -> tuple[
     return dur, max_gap, avg_lp
 
 
+def _silence_threshold(w) -> float:
+    p98 = float(np.percentile(w.db, 98))
+    return min(max(-46.0, float(w.floor) + 9.0), p98 - 18.0)
+
+
 def _apply_silence_gate(
     log_probs: np.ndarray,
     w,
@@ -463,8 +468,7 @@ def _apply_silence_gate(
 
     if penalty <= 0 or len(log_probs) == 0 or w is None or len(w.db) < 4:
         return log_probs
-    p98 = float(np.percentile(w.db, 98))
-    sil_thr = min(max(-46.0, float(w.floor) + 9.0), p98 - 18.0)
+    sil_thr = _silence_threshold(w)
     T = len(log_probs)
     times = actual_start + (np.arange(T, dtype=np.float32) + np.float32(0.5)) * np.float32(frame_dur)
     hop_idx = np.clip(np.rint(times / np.float32(HOP)).astype(np.int32), 0, len(w.db) - 1)
@@ -501,6 +505,33 @@ def _is_crushed_seg(valid: list[tuple[int, int, float]], frame_dur: float) -> bo
     return dur < len(valid) * 0.025 or (dur < len(valid) * 0.035 and avg_lp < -4.0)
 
 
+def _is_bad_alignment(
+    valid: list[tuple[int, int, float]],
+    ns_rel: float,
+    ne_rel: float,
+    orig_s_rel: float,
+    orig_e_rel: float,
+    frame_dur: float,
+    w=None,
+) -> bool:
+    """单句对齐质量拒收兜底：高置信对齐一律采纳；仅在声学得分极差且落进纯静音 / 仍严重压扁 / 跨 20 秒大跳时拒收，
+    回退保留大模型原时间（避免幻觉句或强噪声段把时间轴写坏）。"""
+    if not valid:
+        return True
+    _, _, avg_lp = _span_stats(valid, frame_dur)
+    if avg_lp >= -3.5:
+        return False
+    if _is_crushed_seg(valid, frame_dur):
+        return True
+    if orig_e_rel > orig_s_rel and abs(ns_rel - orig_s_rel) > 20.0 and avg_lp < -4.0:
+        return True
+    if w is not None and len(w.db) >= 4:
+        i0, j0 = w._range(ns_rel, ne_rel)
+        if j0 > i0 and float(np.percentile(w.db[i0:j0], 90)) < _silence_threshold(w):
+            return True
+    return False
+
+
 def _refine_anomalous_runs(
     log_probs: np.ndarray,
     f0: int,
@@ -511,6 +542,7 @@ def _refine_anomalous_runs(
     blank_id: int,
     frame_dur: float,
     intra_blank_penalty: float = 0.03,
+    token_bounds: list[tuple[int, int]] | None = None,
 ) -> tuple[list[list[tuple[int, int, float]]], int]:
     """两遍式异常隔离重对齐：
     - 第一遍正常对齐的 98%+ 句子完全不动；
@@ -556,29 +588,40 @@ def _refine_anomalous_runs(
 
         sub_f0 = (f0 + trimmed[a - 1][-1][1]) if (a > 0 and trimmed[a - 1]) else f0
         sub_f1 = (f0 + trimmed[b + 1][0][0]) if (b + 1 < M and trimmed[b + 1]) else f1
+        df = sub_f0 - f0
+        sub_len = sub_f1 - sub_f0
         sub_tokens: list[int] = []
         sub_ranges: list[tuple[int, int]] = []
         sub_bounds: set[int] = set()
+        sub_tok_bounds: list[tuple[int, int]] | None = [] if token_bounds is not None else None
         for k in range(a, b + 1):
             _, a_i, b_i = ranges[k]
             s_a = len(sub_tokens)
             sub_tokens.extend(flat_tokens[a_i:b_i])
+            if sub_tok_bounds is not None and token_bounds is not None:
+                for lf, hf in token_bounds[a_i:b_i]:
+                    nlf = max(0, min(sub_len - 1, lf - df))
+                    nhf = max(nlf, min(sub_len - 1, hf - df))
+                    sub_tok_bounds.append((nlf, nhf))
             s_b = len(sub_tokens)
             sub_ranges.append((s_a, s_b))
             if s_b > s_a:
                 sub_bounds.add(s_b)
 
-        if sub_tokens and sub_f1 - sub_f0 >= len(sub_tokens):
+        if sub_tokens and sub_len >= len(sub_tokens):
             sub_spans = ctc_viterbi_align(
                 log_probs[sub_f0:sub_f1],
                 sub_tokens,
                 blank=blank_id,
+                token_bounds=sub_tok_bounds,
                 frame_dur=frame_dur,
+                band_margin_s=12.0,
+                band_slope=0.25,
+                band_cap=2.0,
                 intra_blank_penalty=intra_blank_penalty,
                 seg_boundaries=sub_bounds,
             )
             if sub_spans:
-                df = sub_f0 - f0
                 cand: list[list[tuple[int, int, float]]] = []
                 for s_a, s_b in sub_ranges:
                     if s_b <= s_a:
@@ -590,7 +633,12 @@ def _refine_anomalous_runs(
                 before_gaps = [_span_stats(trimmed[k], frame_dur)[1] for k in range(a, b + 1)]
                 after_durs = [_span_stats(v, frame_dur)[0] for v in cand]
                 after_gaps = [_span_stats(v, frame_dur)[1] for v in cand]
-                if max(after_durs, default=0.0) < max(before_durs, default=0.0) * 0.85 or max(after_gaps, default=0.0) < max(before_gaps, default=0.0) - 1.0:
+                before_crushed = sum(1 for k in range(a, b + 1) if _is_crushed_seg(trimmed[k], frame_dur))
+                after_crushed = sum(1 for v in cand if _is_crushed_seg(v, frame_dur))
+                un_crushed = after_crushed < before_crushed and not any(_is_stretched_seg(v, frame_dur) for v in cand)
+                if (max(after_durs, default=0.0) < max(before_durs, default=0.0) * 0.85
+                        or max(after_gaps, default=0.0) < max(before_gaps, default=0.0) - 1.0
+                        or un_crushed):
                     for off_k, v in enumerate(cand):
                         if v:
                             trimmed[a + off_k] = v
@@ -709,11 +757,12 @@ def align_segments(
         if not flat_tokens or win_len < len(flat_tokens):
             continue
 
+        active_bounds = token_bounds if bounds_ok else None
         spans = ctc_viterbi_align(
             log_probs[f0:f1],
             flat_tokens,
             blank=blank_id,
-            token_bounds=token_bounds if bounds_ok else None,
+            token_bounds=active_bounds,
             frame_dur=frame_dur,
             band_margin_s=12.0,
             band_slope=0.25,
@@ -722,19 +771,26 @@ def align_segments(
         if not spans:
             continue
 
-        trimmed_list, _ = _refine_anomalous_runs(log_probs, f0, f1, flat_tokens, ranges, spans, blank_id, frame_dur)
+        trimmed_list, _ = _refine_anomalous_runs(
+            log_probs, f0, f1, flat_tokens, ranges, spans, blank_id, frame_dur, token_bounds=active_bounds
+        )
         win_last_end = prev_win_end
         for (idx, a_i, b_i), valid in zip(ranges, trimmed_list):
             if b_i <= a_i or not valid:
                 continue
             ns_rel = actual_start + (f0 + valid[0][0]) * frame_dur
             ne_rel = actual_start + (f0 + valid[-1][1]) * frame_dur
-            if ne_rel > ns_rel + 0.05:
-                out[idx]["start"] = round(ns_rel + offset, 3)
-                out[idx]["end"] = round(ne_rel + offset, 3)
-                out[idx]["timing"] = "aligned"
-                aligned_n += 1
-                win_last_end = max(win_last_end, ne_rel)
+            if ne_rel <= ns_rel + 0.05:
+                continue
+            orig_s_rel = out[idx]["start"] - offset
+            orig_e_rel = out[idx]["end"] - offset
+            if _is_bad_alignment(valid, ns_rel, ne_rel, orig_s_rel, orig_e_rel, frame_dur, w=w):
+                continue
+            out[idx]["start"] = round(ns_rel + offset, 3)
+            out[idx]["end"] = round(ne_rel + offset, 3)
+            out[idx]["timing"] = "aligned"
+            aligned_n += 1
+            win_last_end = max(win_last_end, ne_rel)
         prev_win_end = win_last_end
 
     for s in out:
