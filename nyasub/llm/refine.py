@@ -628,9 +628,41 @@ def _merge_into(keep, others):
         keep["zone"] = _zone(rect, keep.get("vertical"))
 
 
+def _strip_earlier_lines(big, small):
+    """逐行先后渐显的画面字（small 比 big 早出现 >= 0.4s，big 是多行字幕，且 small 恰好对应 big 里的整行）：
+    不再把 small 并进 big 拉早起点，而是把 small 那几行从 big 里剥离，让先出和后出的行各自保留真实出现时间与几何框。
+    返回 True 表示已剥离（跳过常规合并）。"""
+    from ..sources.ocr import _zone
+
+    if (big["start"] - small["start"] < 0.4
+            or big.get("kind") == "scene" or small.get("kind") == "scene"
+            or small.get("dropped")):
+        return False
+    big_lines = [l for l in (big.get("text") or "").split("\n") if l.strip()]
+    small_norms = {norm(l) for l in (small.get("text") or "").split("\n") if norm(l)}
+    if len(big_lines) < 2 or not small_norms:
+        return False
+    rem_lines = [l for l in big_lines if norm(l) not in small_norms]
+    if not rem_lines or len(rem_lines) == len(big_lines):
+        return False
+    big["text"] = "\n".join(rem_lines)
+    big["lines"] = len(rem_lines)
+    pieces = big.get("pieces") or []
+    rem_pieces = [p for p in pieces if norm(p[4]) not in small_norms]
+    if rem_pieces:
+        big["pieces"] = rem_pieces
+        rect = [round(v, 4) for v in _union([p[:4] for p in rem_pieces])]
+        big["rect"] = rect
+        big["crop_rect"] = list(rect)
+        big["snap_rect"] = list(rect)
+        big["zone"] = _zone(rect, big.get("vertical"))
+    return True
+
+
 def fold_dups(events):
     """复核完同一块字还剩几条的，并成一条：本地切出的一小块在另一个画面时刻单独复核，模型读出整块、按整块重新找了时间，
     就和本地认全的那条重复了；或者模型那一刻只读出标题的一个字。条件：框大半落在另一条里、时间大半重叠、字是它的一部分。
+    若 small 比 big 早出现 >= 0.4s 且恰好是 big 多行字幕里的整行（逐行渐显），则从 big 剥离该行而非吞并。
     返回被并掉的条数。"""
     keep, gone = sorted(events, key=lambda e: -_area(e["rect"])), set()
     for i, big in enumerate(keep):
@@ -644,6 +676,9 @@ def fold_dups(events):
                     or _covered(big["rect"], small["rect"]) < 0.8
                     or inter < 0.5 * min(big["end"] - big["start"], small["end"] - small["start"])
                     or norm(small["text"]) not in norm(big["text"])):
+                continue
+            if _strip_earlier_lines(big, small):
+                log(f"  {big['id']}：与早出现的 {small['id']}（{small['text'].replace(chr(10), ' / ')}）为逐行渐显，保留各自出现时间")
                 continue
             _merge_into(big, [small])
             gone.add(small["id"])

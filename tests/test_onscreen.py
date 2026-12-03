@@ -1119,6 +1119,20 @@ def test_refine_folds_duplicate_pieces_of_same_text():
     assert fold_dups(ev2) == 0
     assert [e["id"] for e in ev2] == ["o280", "o283"]
 
+    # 逐行先后渐显（o27 先出现 0.8s，o28 后出现且被复核读成两行）：从 o28 剥离 o27 那一行，各自保留真实出现时间与框
+    first_line = {"id": "o27", "start": 99.446, "end": 101.046, "text": "ここに", "kind": "caption",
+                  "rect": [0.4516, 0.9028, 0.5547, 0.9847],
+                  "pieces": [[0.4516, 0.9028, 0.5547, 0.9847, "ここに"]]}
+    both_lines = {"id": "o28", "start": 100.246, "end": 101.096, "text": "そうでしたか\nここに", "kind": "caption",
+                  "rect": [0.4082, 0.8187, 0.598, 0.9847],
+                  "pieces": [[0.4082, 0.8187, 0.598, 0.9056, "そうでしたか"]]}
+    ev3 = [first_line, both_lines]
+    assert fold_dups(ev3) == 0
+    assert [e["id"] for e in ev3] == ["o27", "o28"]
+    assert first_line["start"] == 99.446 and first_line["text"] == "ここに"
+    assert both_lines["start"] == 100.246 and both_lines["text"] == "そうでしたか"
+    assert both_lines["rect"] == [0.4082, 0.8187, 0.598, 0.9056]
+
 
 def test_music_mark_subtitle_does_not_stretch_cue():
     """「♬〜」字幕一挂十几秒，和片名并成一条时时间按片名的；只有它自己时照旧。"""
