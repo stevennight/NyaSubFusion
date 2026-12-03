@@ -631,10 +631,12 @@ def _merge_into(keep, others):
 def _strip_earlier_lines(big, small):
     """逐行先后渐显的画面字（small 比 big 早出现 >= 0.4s，big 是多行字幕，且 small 恰好对应 big 里的整行）：
     不再把 small 并进 big 拉早起点，而是把 small 那几行从 big 里剥离，让先出和后出的行各自保留真实出现时间与几何框。
+    注：若 big 在复核时因 VLM 框囊括了 small 被 track_region 往回拉早了 start，需按 start_local 判断并在剥离后恢复。
     返回 True 表示已剥离（跳过常规合并）。"""
     from ..sources.ocr import _zone
 
-    if (big["start"] - small["start"] < 0.4
+    big_start = big.get("start_local", big["start"])
+    if (big_start - small["start"] < 0.4
             or big.get("kind") == "scene" or small.get("kind") == "scene"
             or small.get("dropped")):
         return False
@@ -647,6 +649,8 @@ def _strip_earlier_lines(big, small):
         return False
     big["text"] = "\n".join(rem_lines)
     big["lines"] = len(rem_lines)
+    if big_start > big["start"]:
+        big["start"] = round(big_start, 3)
     pieces = big.get("pieces") or []
     rem_pieces = [p for p in pieces if norm(p[4]) not in small_norms]
     if rem_pieces:
@@ -684,6 +688,8 @@ def fold_dups(events):
             gone.add(small["id"])
             log(f"  {big['id']}：{small['id']}（{small['text'].replace(chr(10), ' / ')}）是同一块字，合成一条")
     events[:] = [e for e in events if e["id"] not in gone]
+    for e in events:
+        e.pop("start_local", None)
     return len(gone)
 
 
@@ -886,7 +892,8 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
                                       and not _clipped(mine_box, text, keep.get("vertical"), aspect)) else box
                 if _covered(mine_box, chosen) < 0.6:
                     # 本地只认出这块字的一小部分（花字标题），认出的那一小块常常只闪了一下，时间也不全：
-                    # 按模型的框回原视频前后找这块字待了多久，和本地的时间合起来
+                    # 按模型的框回原视频前后找这块字待了多久，和本地的时间合起来；同时记下 start_local 供 fold_dups 识别逐行渐显
+                    keep.setdefault("start_local", keep["start"])
                     start, end = track_region(str(video), t, chosen, aspect)
                     start, end = max(start, keep["start"] - RETIME_MAX), min(end, keep["end"] + RETIME_MAX)
                     keep["start"], keep["end"] = round(min(keep["start"], start), 3), round(max(keep["end"], end), 3)
