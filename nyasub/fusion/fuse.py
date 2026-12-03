@@ -444,23 +444,19 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     # 只有音乐记号的字幕不要了，但还算“这段有字幕”：放音乐时语音识别出的歌声、杂音不单独成条（和以前一样）
     music = [dict(c, src="subs") for c in subs if music_only(c["text"])]
     text_items = sub_items + music + [o for o in ocr_items if o["src"] == "telop"]
-    asr_items, n_hint, quoted_ids = [], 0, {}
+    asr_items, n_hint = [], 0
     for a in asr:
         hit, txt = _concat(text_items, a["start"], a["end"], slack=0.5)
         # 画面上只是从这句话里摘出来的几个字（旁白“日本の伝統工芸をはじめ、各地の食文化、建築まで”时的「伝統工芸」「建築」），
-        # 同时的画面字合起来也没说到这句话的一半：不算“画面字已经有了”，这句话单独成条，否则整句被丢掉 / 附到那两个字上，
-        # 翻译出来只剩“传统工艺”。一句长话配好几行采访硬字幕的，每行也是这句话的一段，但合起来说到了大半，不算
-        # 底部居中的一整句是这句话的字幕（采访硬字幕常把话缩短：「豆を煮た弁当も何も 雪の中に迷い込んでしまった」之于
-        # “…舞い込んでしまって、どこに置いたか忘れてしまって、見えないくなってしまって”），不是摘出的几个字，照旧用它；
-        # 底部只打出一个词的（“ぜいたくな食べ物だ”时的「ぜいたく」）还是摘出的字
+        # 同时的画面字合起来也没说到这句话的一半：不算“画面字已经有了”，放行这段语音一起进 organize，否则整句被丢掉 / 附到那两个字上，
+        # 翻译出来只剩“传统工艺”。这里不再在规则层硬删画面字（避免短硬字幕被语音踢掉后、语音又在 organize 里被下一屏硬字幕踢掉而两头落空），
+        # 画面字与语音统一交给 organize 大模型结合上下文决定去留或合并。
         sentence = lambda x: _bottom_center(x) and len(norm(x["text"])) >= 6
         quotes = [x for x in hit if x["src"] == "telop" and not sentence(x) and _quoted(x["text"], a["text"])]
         if quotes and not any(x["src"] == "subs" for x in hit) and _share(_content(a["text"]), [x["text"] for x in hit]) < 0.5:
             asr_items.append({"id": a["id"], "src": "asr", "start": a["start"], "end": a["end"], "text": a["text"],
                               "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
                               **({"speaker": a["speaker"]} if a.get("speaker") else {})})
-            for x in quotes:  # 这几个字语音里念了，和有字幕时一样按重复去掉
-                quoted_ids.setdefault(x["id"], a["id"])
             continue
         s = sim(a["text"], txt) if txt else 0
         if s >= asr_th:
@@ -475,13 +471,6 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         target["asr_hint"] = (target.get("asr_hint", "") + " " + a["text"]).strip()
         n_hint += 1
 
-    quoted_ids = {k: v for k, v in quoted_ids.items()  # 另一句语音附在它上面的，它还是那句话的字幕，留着
-                  if not any(o["id"] == k and o.get("asr_hint") for o in ocr_items)}
-    if quoted_ids:
-        ocr_items = [o for o in ocr_items if o["id"] not in quoted_ids]
-        for e in ocr_events:
-            if e["id"] in quoted_ids:
-                e["dup_of"] = [quoted_ids[e["id"]]]
     items = sub_items + ocr_items + asr_items
     items.sort(key=lambda x: (x["start"], x["end"]))
 

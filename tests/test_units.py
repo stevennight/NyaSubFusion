@@ -137,24 +137,27 @@ def test_fuse_dup_needs_most_of_the_text():
 
 
 def test_fuse_keeps_speech_when_screen_only_quotes_a_few_words():
-    """没有字幕的预告：旁白一整句，画面上只打出其中两三个字（「伝統工芸」「建築」）。这句话单独成条、那几个字按重复去掉，
-    不能整句被当成“画面字已经有了”丢掉。一句长话配几行采访硬字幕的（每行都是这句话的一段、合起来说到了大半），
-    以及硬字幕之外只多了“ね。そう、あ、…うん”语气词的，照旧用硬字幕。"""
+    """没有字幕的预告：旁白一整句，画面上只打出其中两三个字（「伝統工芸」「建築」）。这句话单独放行进 organize，
+    同时不再在融合层硬删画面字（避免短硬字幕被语音顶掉、语音又在 organize 里被下一屏顶掉而两头落空），统一交给 organize 裁决。"""
     ja = lang.get("ja")
     ocr = [_ocr("o1", 10.0, 12.5, "伝統工芸", rect=(0.08, 0.55, 0.49, 0.72), zone="middle"),
            _ocr("o2", 15.8, 17.4, "建築", rect=(0.05, 0.76, 0.28, 0.95)),
            _ocr("o3", 40.0, 43.0, "昔 昭和の夜汽車というのは"),
            _ocr("o4", 43.0, 46.0, "こういうほのかな明かりを"),
            _ocr("o5", 46.0, 49.0, "つけてたということで"),
-           _ocr("o6", 60.0, 62.0, "踊り食いね")]
+           _ocr("o6", 60.0, 62.0, "踊り食いね"),
+           _ocr("o154", 80.0, 81.9, "あと同時に"),
+           _ocr("o155", 81.9, 87.0, "命を頂く 食材のありがたさ大事さ")]
     asr = [{"id": "a1", "start": 10.0, "end": 17.0, "text": "日本の伝統工芸をはじめ、各地の食文化、建築まで、"},
            {"id": "a2", "start": 40.0, "end": 49.0, "text": "昔昭和の夜汽車っていうのはこういうね、ほのかな明かりをですね、つけてたということで"},
-           {"id": "a3", "start": 60.0, "end": 62.0, "text": "ね。そう、あ、踊り食いね、うん。"}]
+           {"id": "a3", "start": 60.0, "end": 62.0, "text": "ね。そう、あ、踊り食いね、うん。"},
+           {"id": "a96", "start": 80.4, "end": 83.7, "text": "ま、と同時に、命をいただくじゃないですけど、"}]
     out = fuse([], ocr, asr, FUSION, ja, 100)
     kept = {it["id"]: it for it in out["items"]}
-    assert kept["a1"]["src"] == "asr" and "o1" not in kept and "o2" not in kept
-    assert ocr[0]["dup_of"] == ["a1"] and ocr[1]["dup_of"] == ["a1"]
+    assert kept["a1"]["src"] == "asr" and {"o1", "o2"} <= set(kept)
+    assert not ocr[0].get("dup_of") and not ocr[1].get("dup_of")
     assert {"o3", "o4", "o5", "o6"} <= set(kept) and "a2" not in kept and "a3" not in kept
+    assert {"o154", "o155", "a96"} <= set(kept) and not ocr[6].get("dup_of")
 
 
 def test_fuse_keeps_bottom_interview_caption_shorter_than_speech():
