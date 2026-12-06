@@ -747,6 +747,7 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
   };
   const [texts, setTexts] = useState<Record<string, string[]>>(() => Object.fromEntries(fields.map((f) => [f, piecesOf(f)])));
   const [alts, setAlts] = useState<{ orig: string; tr: string }[] | null>(null);
+  const [heard, setHeard] = useState<{ orig: string; tr: string; reason: string; lang: string } | "loading" | null>(null);
   const [instr, setInstr] = useState("");
   const [busy, setBusy] = useState(false);
   const [pop, setPop] = useState<{ wi: number; si: number; x: number; y: number; value: string } | null>(null);
@@ -788,8 +789,18 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
     if (!s.pid) return;
     setBusy(true);
     setAlts([]);
+    setHeard(null);
     try { setAlts((await api.retranslate(s.pid, cue.id, { instruction: instr })).alts); }
     catch (e) { setAlts(null); s.setError((e as Error).message); }
+    finally { setBusy(false); }
+  };
+  const relisten = async () => {
+    if (!s.pid) return;
+    setBusy(true);
+    setAlts(null);
+    setHeard("loading");
+    try { setHeard(await api.relisten(s.pid, cue.id, { instruction: instr })); }
+    catch (e) { setHeard(null); s.setError((e as Error).message); }
     finally { setBusy(false); }
   };
   const saveReading = async () => {
@@ -1027,8 +1038,25 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
         ))}
         <div className="row" style={{ marginTop: 8 }}>
           <button className="btn sm" disabled={busy} onClick={retranslate} title={multi ? "整句一起重译，候选会按同样的段数分好" : "重新翻译这一句"}>↻ 整句重新翻译</button>
-          <input className="inp" style={{ flex: 1 }} placeholder="附加要求，例如：更口语一点" value={instr} onChange={(e) => setInstr(e.target.value)} />
+          <button className="btn sm" disabled={busy} onClick={relisten} title="截取这句前后 3 秒原声 + 画面帧 + 本集术语表，请大模型重新精听并给出原文和译文建议">🎧 重听这一句</button>
+          <input className="inp" style={{ flex: 1 }} placeholder="附加要求，例如：更口语一点 / 注意当地地名" value={instr} onChange={(e) => setInstr(e.target.value)} />
         </div>
+        {heard && (
+          <div className="alts">
+            {heard === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在截取原声和画面精听…</div> : (
+              <button onClick={() => {
+                const body: Record<string, unknown> = { orig: heard.orig, parts: null };
+                if (heard.tr) body.tr = { [heard.lang || d.targets[0]]: heard.tr };
+                patch(body, "已按精听结果更新原文与译文（Ctrl+Z 可撤销）");
+                setHeard(null);
+              }}>
+                <div className="dim" style={{ fontSize: 11 }}>精听建议{heard.reason ? ` · ${heard.reason}` : ""}（点此采纳）</div>
+                <div className="piece ja">{heard.orig}</div>
+                {heard.tr && <div className="piece">{heard.tr}</div>}
+              </button>
+            )}
+          </div>
+        )}
         {alts && (
           <div className="alts">
             {alts.length === 0 ? <div className="dim" style={{ marginTop: 8 }}>请求中…</div> : alts.map((alt) => {

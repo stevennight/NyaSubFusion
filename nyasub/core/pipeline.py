@@ -798,7 +798,7 @@ class Run:
                 elif c.api_timing_provider.strip():
                     extra_kw["timing_ep"] = self.cfg.endpoint("asr_timing")
             segs, detected = asr_api.transcribe(str(self.proj / wav),
-                                                dict(c.model_dump(), context=asr_context, names=self._user_terms()),
+                                                dict(c.model_dump(), context=asr_context, names=self._asr_names()),
                                                 self.cfg.endpoint("asr"),
                                                 whisper_lang, offset=info.get("audio_offset", 0.0),
                                                 duration=info["duration"], junk=junk, cache_dir=self.proj / "llm_cache",
@@ -995,6 +995,24 @@ class Run:
             if src and src not in seen and t.get("from") in ("manual", "import"):
                 seen.add(src)
                 out.append(t)
+        return out
+
+    def _asr_names(self):
+        """给云端多模态 ASR 的专词表：人工术语表 + 已有广播/外挂字幕中提取的专名与高频领域词。"""
+        out = list(self._user_terms())
+        seen = {(t.get("src") or "").strip() for t in out}
+        subs = self.results.get("subs")
+        if subs is None:
+            subs = load_json(self._out_path("subs"), [])
+        if subs:
+            from ..sources.subtitle import extract_asr_terms
+
+            src_lang = self.cfg.project.source if self.cfg.project.source != "auto" else ""
+            for t in extract_asr_terms(subs, src_lang=src_lang):
+                s = (t.get("src") or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(t)
         return out
 
     def _series_terms_digest(self):

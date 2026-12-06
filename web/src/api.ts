@@ -75,6 +75,8 @@ export const api = {
     call<{ saved: string }>(`/api/projects/${pid}/readings`, json("POST", body)),
   retranslate: (pid: string, cid: string, body: { instruction?: string; lang?: string }) =>
     call<{ alts: { orig: string; tr: string }[]; lang: string }>(`/api/projects/${pid}/cues/${cid}/retranslate`, json("POST", body)),
+  relisten: (pid: string, cid: string, body: { instruction?: string; lang?: string } = {}) =>
+    call<{ orig: string; tr: string; reason: string; lang: string }>(`/api/projects/${pid}/cues/${cid}/relisten`, json("POST", body)),
   retranslateBatch: (pid: string, ids: string[], body: { instruction?: string; type?: string; lang?: string } = {}) =>
     call<EditResult & { updated: number }>(`/api/projects/${pid}/cues/retranslate_batch`, json("POST", { ids, ...body })),
   clearUsage: (pid: string) => call<UsageStats>(`/api/projects/${pid}/usage`, { method: "DELETE" }),

@@ -184,3 +184,47 @@ def test_listen_provider_moved_away_by_old_versions_is_restored(tmp_path, monkey
     # 之后在「设置」里改成跟着翻译接口（删掉这一项），不会再被挪回来
     (tmp_path / "config.toml").write_text('[llm]\ntranslate = "custom"\n', encoding="utf-8")
     assert config.load()[0].llm.listen == ""
+
+
+def test_extract_asr_terms_from_subs():
+    """从已有字幕提取官方 ruby_hints、括号说话人姓名及日语固有名词/高频领域词，过滤通用声音/角色标签。"""
+    from nyasub.sources.subtitle import extract_asr_terms
+
+    cues = [
+        {"text": "（金倉）こんにちは。", "ruby_hints": [{"src": "神名樋山", "reading": "かんなびやま"}]},
+        {"text": "（笑い声）\n（取材者）どうですか？"},
+        {"text": "唐津市呼子町で若衆会の大綱引が始まります。"},
+        {"text": "若衆たちが綱を運びます。"},
+    ]
+    got = extract_asr_terms(cues, src_lang="ja")
+    srcs = [t["src"] for t in got]
+    assert "神名樋山" in srcs and next(t for t in got if t["src"] == "神名樋山")["reading"] == "かんなびやま"
+    assert "金倉" in srcs
+    assert "笑い声" not in srcs and "取材者" not in srcs
+    assert any("唐津" in s or "呼子" in s for s in srcs)
+
+
+def test_relisten_one_sends_audio_context_and_terms(tmp_path, wav, monkeypatch):
+    """审校页单条精听：切取前后 ±3 秒原声，附带上下文与术语表发给听音模型，返回建议原文、译文和说明。"""
+    from nyasub import lang
+
+    captured = {}
+
+    def fake(self, system, user, images=None, audio=None):
+        captured["user"] = user
+        captured["audio"] = audio
+        self.usage = {"prompt_tokens_details": {"audio_tokens": 120}}
+        return {"orig": "あ、宮ノ町若衆から！", "tr": "啊 宫之町若众给的", "reason": "方言「わっかしゅう」听成了「ばっかし」"}
+
+    monkeypatch.setattr(client.LLM, "_call", fake)
+    c1 = cue("q1", 1.0, 3.0, "顔覚えとけ、森川のおじちゃん")
+    c2 = cue("q2", 3.5, 5.5, "あ、宮ん町ばっかし。")
+    terms = [{"src": "若衆会", "reading": "わかしゅうかい", "tr": "若众会", "note": "主办呼子大拔河的青年团体"}]
+    res = listen.relisten_one(
+        c2, [c1, c2], _cfg(listen_model="gem"), tmp_path / "cache", wav, None, tmp_path / "clips",
+        lang.get("ja"), lang.get("zh-Hans"), terms=terms, instruction="注意当地祭典团体名",
+    )
+    assert res == {"orig": "あ、宮ノ町若衆から！", "tr": "啊 宫之町若众给的", "reason": "方言「わっかしゅう」听成了「ばっかし」"}
+    assert captured["audio"] is not None and captured["audio"][1] in ("mp3", "wav")
+    assert "若衆会（わかしゅうかい）" in captured["user"] and "注意当地祭典团体名" in captured["user"]
+    assert "顔覚えとけ" in captured["user"]

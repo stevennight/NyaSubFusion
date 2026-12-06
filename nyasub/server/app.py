@@ -2080,6 +2080,35 @@ def create_app(token: str | None = None) -> FastAPI:
                   orig_edited=edited)
         return {"alts": alts, "lang": tgt}
 
+    @app.post("/api/projects/{pid}/cues/{cid}/relisten")
+    def relisten_cue(pid: str, cid: str, body: dict = Body(default={})):
+        """审校页单条精听：截取该句前后 ±3 秒原声 + 关键帧 + 术语表发给多模态大模型，返回建议原文与译文。"""
+        from ..llm.listen import relisten_one
+
+        run = make_run(pid)
+        run.load_state()
+        cues, _, _, _ = run.render_context()
+        i = next((k for k, c in enumerate(cues) if c["id"] == cid), None)
+        if i is None:
+            raise HTTPException(404, "没有这条字幕")
+        tgt = lang.canonical(body.get("lang") or run.cfg.project.targets[0])
+        tr_stage = run.results.get("translate") or {}
+        gl_file = load_json(run.proj / "glossary.json")
+        terms = (gl_file or tr_stage.get("glossary") or {}).get("terms", [])
+        audio_rel = (run.results.get("audio") or {}).get("wav")
+        wav_path = (run.proj / audio_rel) if audio_rel else (run.proj / "media" / "audio.wav")
+        audio_offset = float((run.results.get("probe") or {}).get("audio_offset") or 0.0)
+        try:
+            got = relisten_one(
+                cues[i], cues[max(0, i - 3): i + 4], run.cfg, run.proj / "llm_cache",
+                wav_path, run.proj.video, run.proj / "media" / "relisten",
+                lang.get(run.src), lang.get(tgt), terms=terms,
+                instruction=body.get("instruction", ""), audio_offset=audio_offset,
+            )
+        except RuntimeError as e:
+            raise HTTPException(400, str(e))
+        return {**got, "lang": tgt}
+
     @app.post("/api/projects/{pid}/cues/retranslate_batch")
     def retranslate_batch_cues(pid: str, body: dict = Body(default={})):
         """整批重译多条字幕（复用整部翻译的节目信息、术语表、前后文和排版规则），算一步撤销。"""

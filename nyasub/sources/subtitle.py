@@ -452,3 +452,85 @@ def load_cues(path, ruby_ratio=0.7):
         if check:
             c["speaker_check"] = check
     return cues
+
+
+_SPK_TAG = re.compile(r"^\s*[（(]([^）)]{1,10})[）)]\s*\S")
+_SPK_GENERIC = re.compile(
+    r"^(?:取材者|一同|全員|語り|ナレーション|アナウンス|放送|電話|スタッフ|記者|司会|"
+    r".*(?:の声|笑い|拍手|歓声|泣き|叫び|音|音楽|伴奏|歌|拍|囃子|声)$)"
+)
+
+
+def extract_asr_terms(cues, src_lang: str = "", max_terms: int = 80) -> list[dict]:
+    """从已有字幕（如广播字幕）中零成本提取高价值专词 / 人名 / 地名 / 高频领域词，提前喂给云端 ASR。
+    优先级：1) ARIB 官方 ruby_hints（>=2 字）；2) 括号说话人姓名；3) 日语分词器识别的固有名词与高频难读名词。"""
+    if not cues:
+        return []
+    from collections import Counter
+
+    terms: list[dict] = []
+    seen: set[str] = set()
+
+    def add(src: str, reading: str = ""):
+        src = (src or "").strip()
+        if len(src) < 2 or src in seen or len(terms) >= max_terms:
+            return
+        seen.add(src)
+        terms.append({"src": src, **({"reading": reading.strip()} if reading and reading.strip() else {})})
+
+    # 1. 官方振假名读音提示（如 ARIB-TTML 回收的专名/难读词）
+    for c in cues:
+        for h in c.get("ruby_hints") or []:
+            add(h.get("src", ""), h.get("reading", ""))
+
+    # 2. 括号说话人标签（如「（金倉）」「（千代子）」）
+    spk_cnt: Counter[str] = Counter()
+    for c in cues:
+        for line in (c.get("text") or "").split("\n"):
+            m = _SPK_TAG.match(line)
+            if m:
+                name = m.group(1).strip()
+                if len(name) >= 2 and not _SPK_GENERIC.match(name):
+                    spk_cnt[name] += 1
+    for name, _ in spk_cnt.most_common():
+        add(name)
+
+    # 3. 日语固有名词 + 高频非基础名词（如「若衆」「呼子」「名護屋」「たたら」）
+    sample = "".join((c.get("text") or "") for c in cues[:80])
+    is_ja = (src_lang or "").lower().startswith("ja") or bool(re.search(r"[\u3040-\u30ff]", sample))
+    if is_ja and len(terms) < max_terms:
+        try:
+            from .. import lang as lang_mod
+
+            ja = lang_mod.get("ja")
+            proper_cnt: Counter[str] = Counter()
+            domain_cnt: Counter[str] = Counter()
+            readings: dict[str, str] = {}
+            for c in cues:
+                txt = (c.get("text") or "").replace("\n", " ")
+                for w in ja.annotate(txt):
+                    t = (w.get("t") or "").strip()
+                    if len(t) < 2 or w.get("num"):
+                        continue
+                    rd = "".join(sg[1] if len(sg) > 1 else sg[0] for sg in (w.get("segs") or []))
+                    if w.get("p"):
+                        proper_cnt[t] += 1
+                        if rd and rd != t:
+                            readings.setdefault(t, rd)
+                    elif w.get("pos") == "noun" and w.get("guess"):
+                        domain_cnt[t] += 1
+                        if rd and rd != t:
+                            readings.setdefault(t, rd)
+            for t, _ in proper_cnt.most_common():
+                add(t, readings.get(t, ""))
+                if len(terms) >= max_terms:
+                    break
+            for t, cnt in domain_cnt.most_common():
+                if cnt < 2:
+                    break
+                add(t, readings.get(t, ""))
+                if len(terms) >= max_terms:
+                    break
+        except Exception:
+            pass
+    return terms

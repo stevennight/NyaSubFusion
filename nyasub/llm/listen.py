@@ -166,3 +166,109 @@ NOTE = """
 原文带「？」的照原文是问句；没有「？」、光看文字分不出问句和陈述、看不出语气时以标注为准
 （比如句尾「〜の」标了陈述，就不要译成问句；标了生气地骂，就不要译成逗着玩）。
 “原声听着像”只在原文读不通时参考。标注只帮你理解，不要把它写进译文。"""
+
+
+RELISTEN_SYSTEM = """你是影视字幕精听与校对专家。给你一小段节目原声（前后各多留约 3 秒方便听清上下文）、可选的当前画面帧、前后几句上下文以及本集术语表。
+用户怀疑目标字幕的原文可能听错了（例如方言口音、多人同时说话、专有名词近音错字等）。
+你的任务：
+1. 仔细听原声中目标时间段真正说的话，结合画面细节（服装文字、物品、动作等）与本集术语表判断真实原文；
+2. 给出对应的自然流畅的目标语言译文；
+3. 用简短的一句话（25 字以内）说明你听到了什么、与原识别有何不同（若原识别本身没错也如实说明）。
+只输出 JSON：{"orig": "听清后的准确原文", "tr": "对应的目标语言译文", "reason": "简短说明"}"""
+
+
+def _pick_audio_purpose(cfg):
+    """挑一个能听音频的用途：优先 listen，未配置时回退 asr。返回 (purpose, ep) 或 (None, None)。"""
+    for purpose in ("listen", "asr"):
+        ep = cfg.endpoint(purpose)
+        kind = ep.get("kind", "openai")
+        if kind in ("openai", "agy") and ep.get("model") and (kind == "agy" or ep.get("key")):
+            return purpose, ep
+    return None, None
+
+
+def _extract_frame(video, t, out_path):
+    """截取 t 秒处的 960px 画面帧，失败返回 None。"""
+    import subprocess
+
+    if not video or not Path(video).exists():
+        return None
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, float(t)):.3f}", "-i", str(video),
+             "-frames:v", "1", "-vf", "scale=960:-1", str(out_path)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return out_path if Path(out_path).exists() and Path(out_path).stat().st_size > 0 else None
+    except Exception:
+        return None
+
+
+def relisten_one(cue, context_cues, cfg, cache_dir, wav, video, clip_dir, src_pack, tgt_pack,
+                 terms=(), instruction="", audio_offset=0.0):
+    """审校页单条精听：切取该句前后 ±3 秒原声 + 1 张画面帧 + 术语表发给多模态大模型，返回 {"orig", "tr", "reason"}。"""
+    from ..sources.asr_api import _encode
+    from .client import LLM
+
+    purpose, ep = _pick_audio_purpose(cfg)
+    if not purpose:
+        raise RuntimeError("没有配置支持听音频的模型（请在「设置」里为「听音」或「语音识别」配置 Gemini 等多模态模型）")
+    if not wav or not Path(wav).exists():
+        raise RuntimeError("找不到项目音频文件（audio.wav），无法重听")
+
+    a = max(0.0, float(cue["start"]) - float(audio_offset) - 3.0)
+    b = max(a + 0.5, float(cue["end"]) - float(audio_offset) + 3.0)
+    clip_dir = Path(clip_dir)
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    tag = f"relisten_{cue['id']}_{round(a * 100)}"
+    audio_path, fmt = _encode(wav, a, b, clip_dir / tag, fallback="wav")
+    mid = (float(cue["start"]) + float(cue["end"])) / 2.0
+    frame_path = _extract_frame(video, mid, clip_dir / f"{tag}.jpg")
+
+    rel = lambda t: fmt_time(max(0.0, float(t) - float(audio_offset) - a))
+    lines = [
+        f"这段原声长 {b - a:.1f} 秒；源语言：{src_pack.name}，目标语言：{tgt_pack.name}。",
+        f"目标句在原声中的大致时段：{rel(cue['start'])} – {rel(cue['end'])}",
+        f"当前原文：{cue['orig']['text'].replace(chr(10), ' / ')}",
+    ]
+    cur_tr = ((cue.get("tr") or {}).get(tgt_pack.code) or {}).get("text", "")
+    if cur_tr:
+        lines.append(f"当前译文：{cur_tr.replace(chr(10), ' / ')}")
+    if context_cues:
+        ctx_rows = []
+        for c in context_cues:
+            mark = "▶" if c["id"] == cue["id"] else " "
+            tr_t = ((c.get("tr") or {}).get(tgt_pack.code) or {}).get("text", "")
+            ctx_rows.append(
+                f"{mark} [{c['id']}] {fmt_time(c['start'])}-{fmt_time(c['end'])} "
+                f"{c['orig']['text'].replace(chr(10), ' / ')}"
+                + (f" → {tr_t.replace(chr(10), ' / ')}" if tr_t else "")
+            )
+        lines.append("\n前后文：\n" + "\n".join(ctx_rows))
+    if terms:
+        t_rows = []
+        for t in terms[:80]:
+            s = (t.get("src") or "").strip()
+            if not s:
+                continue
+            rd = f"（{t['reading'].strip()}）" if (t.get("reading") or "").strip() else ""
+            tr_v = f" → {t['tr'].strip()}" if (t.get("tr") or "").strip() else ""
+            note = f"（{t['note'].strip()[:30]}）" if (t.get("note") or "").strip() else ""
+            t_rows.append(f"- {s}{rd}{tr_v}{note}")
+        if t_rows:
+            lines.append("\n本集术语表（注意当地地名、人名、团体与方言读音）：\n" + "\n".join(t_rows))
+    if instruction and instruction.strip():
+        lines.append(f"\n用户补充提示：{instruction.strip()}")
+    lines.append("\n请仔细听音频并输出 JSON。")
+
+    llm = LLM(cfg, cache_dir=cache_dir, no_cache=True, effort=cfg.effort(purpose), purpose=purpose)
+    images = [{"path": str(frame_path), "label": "当前画面"}] if frame_path else None
+    res = llm.chat_json(RELISTEN_SYSTEM, "\n".join(lines), images=images, audio=(audio_path, fmt))
+    if llm.usage is not None and not _received(llm.usage, b - a):
+        raise RuntimeError(f"接口没有收到音频（{ep['model']} 或当前中转不支持音频输入）")
+    orig = str((res or {}).get("orig") or "").strip()
+    tr = str((res or {}).get("tr") or "").strip()
+    reason = str((res or {}).get("reason") or "").strip()
+    if not orig:
+        raise RuntimeError("模型没有返回有效原文，请稍后重试")
+    return {"orig": orig, "tr": tr, "reason": reason}
