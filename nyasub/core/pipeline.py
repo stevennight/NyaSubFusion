@@ -924,16 +924,34 @@ class Run:
             f"实物上的字 {s['ocr_scene']}" + (f"，和实物上的字连成一框的硬字幕 {s['ocr_caption']}（只留硬字幕那几行）" if s.get("ocr_caption") else "") + (f"，没有来源作证的 {s['ocr_unverified']}" if s.get("ocr_unverified") else "") + f"，振假名 {s.get('ocr_ruby', 0)}，与字幕重复 {s['ocr_dup']}，台词 {s['telop']}，说明 {s['info']}）；"
             f"语音 {s['asr_total']} 段（无字幕覆盖 {s['asr_uncovered']}，作为参考附到字幕上 {s['asr_hint']}）")
 
-    def _hardsub_boxes(self, ocr_events, fused, rects=None, cues=()):
+    def _hardsub_boxes(self, ocr_events, fused, rects=None, cues=None, avoid_overrides=None):
         """真正的硬字幕框（排除台标、背景文字），渲染时用来让开位置。rects：注音时收紧了的框（_text_rects）；
-        cues：字幕用到的画面字（手动恢复了的被丢弃画面字）也算。和背景的字连成一框、只留下硬字幕那几行的，用那几行的框。"""
-        keep = {it["id"] for it in fused["items"] if it["src"] in ("telop", "info")}
-        keep |= {s for c in cues for s in c.get("sources", [])}
+        cues：当前实际存活的字幕——只避让真正生成了字幕的画面字（含手动恢复/关联的）以及与字幕重复的硬字幕（dup_of）；
+        cues 为 None（融合调试阶段）时退回 fused["items"]。
+        avoid_overrides：{oid: True/False}，用户手动标记的强制避让 / 强制不避让。"""
+        if cues is None:
+            keep = {it["id"] for it in fused["items"] if it["src"] in ("telop", "info")}
+        else:
+            keep = {s for c in cues for s in c.get("sources", [])}
+        if avoid_overrides is None:
+            avoid_overrides = normalize_edits(load_json(self.proj / "edits.json", {})).get("ocr_avoid") or {}
         marks = fused.get("ocr_marks", {})
         rects = rects or {}
         cap = lambda e: (marks.get(e["id"]) or {}).get("caption") or {}
-        return [{"start": e["start"], "end": e["end"], "rect": cap(e).get("rect") or rects.get(e["id"], e["rect"]), "vertical": e.get("vertical")}
-                for e in ocr_events if e["id"] in keep or marks.get(e["id"], {}).get("dup_of")]
+        out = []
+        for e in ocr_events:
+            oid = e["id"]
+            if oid in avoid_overrides:
+                if not avoid_overrides[oid]:
+                    continue
+                vert = False  # 手动强制避让时，即使是竖排框也纳入避让
+            elif oid in keep or marks.get(oid, {}).get("dup_of"):
+                vert = e.get("vertical")
+            else:
+                continue
+            out.append({"id": oid, "start": e["start"], "end": e["end"],
+                        "rect": cap(e).get("rect") or rects.get(oid, e["rect"]), "vertical": vert})
+        return out
 
     # ---------- 翻译 ----------
     def _llm_mode(self):
@@ -1515,7 +1533,8 @@ class Run:
             if name in seen:
                 name = name.rsplit(".", 1)[0] + f".{prof.name}.{prof.format}"
             seen.add(name)
-            items = layout.build(cues, prof, self.cfg, self.src, tokens)
+            ocr_rects = {b["id"]: b for b in boxes if b.get("id")}
+            items = layout.build(cues, prof, self.cfg, self.src, tokens, ocr_rects=ocr_rects)
             path = self.proj.video.with_name(name)
             if prof.format == "ass":
                 ass.write(str(path), items, prof, self.cfg.render.styles, aspect, boxes, fallback=self.cfg.render.fallback_style)

@@ -144,15 +144,16 @@ def chunk_system(src, tgt, context: str, tgt_opts: dict, synopsis: str = "",
 
 def _position(it):
     zone = it.get("zone")
-    if zone in ("left", "right"):
-        return {"left": "左侧竖排", "right": "右侧竖排"}[zone]
     r = it.get("rect")
+    coord = f" x{int(round(r[0]*100))}-{int(round(r[2]*100))}% y{int(round(r[1]*100))}-{int(round(r[3]*100))}%" if r else ""
+    if zone in ("left", "right"):
+        return {"left": "左侧竖排", "right": "右侧竖排"}[zone] + coord
     v = {"bottom": "底部", "top": "顶部", "middle": "中部"}.get(zone, "")
     if not r:
         return v
     cx = (r[0] + r[2]) / 2
     h = "居中" if abs(cx - 0.5) < 0.12 else ("偏左" if cx < 0.5 else "偏右")
-    return v + h
+    return v + h + coord
 
 
 def lines_text(it) -> str:
@@ -287,6 +288,7 @@ def organize_system(src, context: str, synopsis: str = "",
    同一个来源里前后几条（原来就是分开的几屏）各自成一条 cue，就算连起来是一句话也不要合并（行尾有“➡”的除外）：要不要合成一条，翻译时按译文再定。
    画面上先后出现的几块说明文字（演职员表一张张换、标签一个个出来）也各自成一条，不要用“｜”接成一条；
    同一块字被识别成了几条（内容重复、两行被分开识别、同一张演职员表读了两遍）才合成一条，orig 里只写一遍。
+   同一时刻画面上相距较远的独立说明标签（例如地图上的不同地标、y 坐标明显隔开超过约 1.5 倍字高）各自单独成一条 info，不要强行合并；确实属于同一块多行画面字并合并时，orig 行序须严格按画面几何阅读顺序（横排 y 从上到下，竖排 x 从右到左），不要颠倒。
    同样的话前后说了两遍（内容相同或相近的几条时间前后错开，比如 A 说完一句画面字后，B 紧接着复述、反问或附和一条字幕，哪怕两者尾韵有重叠、或说话人/语气/敬语不同）是两个人各说了一遍，各自成一条 cue，不要合成一条，也不要把画面字 drop 掉；
    内容相同的几条只有同时出现（起止时间基本重合）时，才是同一句话的不同来源、合成一条。
    标了“不同的人在同一时刻说的”的几条字幕是不同的人说的话（一问一答、两个人说同样的话），每条单独成一条 cue，互相不要合并，内容一样也都要保留。

@@ -791,22 +791,43 @@ def _zone(rect, vertical):
 
 
 def _motion(tr, bounds):
-    """滚动字幕（片尾字幕、跑马灯）：整段时间里文字明显移动过。返回 (vx, vy) 像素/秒，不动返回 None。
-    进出画面时一侧贴着画面边被截掉、不动，这时只看另一侧。"""
+    """滚动字幕（片尾字幕、跑马灯）：整段时间里文字持续、单向移动。返回 (vx, vy) 像素/秒，不动返回 None。
+    进出画面时一侧贴着画面边被截掉、不动，这时只看另一侧。
+    注：只比首尾两帧会把淡入/滑入/退场时局部残缺的静止字幕误判为滚动，
+    观测帧 >= 5 时要求中段（20% → 50% → 80%）也保持同向持续位移。"""
     dt = tr.last - tr.first
-    if dt <= 0 or len(tr.rects) < 2:
+    n = len(tr.rects)
+    if dt <= 0 or n < 2:
         return None
     a, b = tr.rects[0], tr.rects[-1]
     size = statistics.median(min(r[2] - r[0], r[3] - r[1]) for r in tr.rects)  # 字的大小
+    r20 = tr.rects[n // 5] if n >= 5 else None
+    r50 = tr.rects[n // 2] if n >= 5 else None
+    r80 = tr.rects[n - 1 - n // 5] if n >= 5 else None
+
+    def _mid_sustained(i, sign, edge_only=None):
+        """检查 20%→50%→80% 稳定中段是否同向持续移动（静止淡入/淡出字中段位移接近 0）。"""
+        if r20 is None:
+            return True
+        if edge_only is not None:
+            d1 = r50[edge_only] - r20[edge_only]
+            d2 = r80[edge_only] - r50[edge_only]
+            return d1 * sign > 0.15 * size and d2 * sign > 0.15 * size and (d1 + d2) * sign > 1.0 * size
+        c20 = (r20[i] + r20[i + 2]) / 2
+        c50 = (r50[i] + r50[i + 2]) / 2
+        c80 = (r80[i] + r80[i + 2]) / 2
+        d1, d2 = c50 - c20, c80 - c50
+        return d1 * sign > 0.1 * size and d2 * sign > 0.1 * size and (d1 + d2) * sign > 0.6 * size
 
     def axis(i, lo, hi):
         d0, d1 = b[i] - a[i], b[i + 2] - a[i + 2]
         if d0 * d1 > 0 and min(abs(d0), abs(d1)) > 1.5 * size:
-            return (d0 + d1) / 2
+            disp = (d0 + d1) / 2
+            return disp if _mid_sustained(i, 1 if disp > 0 else -1) else 0.0
         if a[i + 2] >= hi - 3 and b[i + 2] >= hi - 3 and abs(d0) > 3 * size:
-            return d0
+            return d0 if _mid_sustained(i, 1 if d0 > 0 else -1, edge_only=i) else 0.0
         if a[i] <= lo + 3 and b[i] <= lo + 3 and abs(d1) > 3 * size:
-            return d1
+            return d1 if _mid_sustained(i, 1 if d1 > 0 else -1, edge_only=i + 2) else 0.0
         return 0.0
 
     vx, vy = axis(0, bounds[0], bounds[2]), axis(1, bounds[1], bounds[3])
@@ -852,8 +873,17 @@ def _clean_short(tr, fps):
 def _build_events(tracks, c, fps, W, H, duration, roi=None, group_static=True):
     half = 0.5 / fps
     bounds = roi or (0, 0, W, H)
+    # 单轨几何重算 vertical：淡入第一帧只检出 1~2 字时首帧可能是方框（vertical=False），
+    # 轨迹收敛后用中位数框重新校准单轨方向（必须在多列合并之前，否则多列竖排大框宽于高会被误翻）
+    for tr in tracks:
+        if len(tr.rects) >= 2:
+            mr = tr.median_rect()
+            tr.vertical = (mr[3] - mr[1]) > (mr[2] - mr[0]) * 1.5 and len(norm(tr.best_text())) > 1
     items = []
     for tr in _stitch(tracks, float(c["max_gap"]), bounds):
+        if len(tr.rects) >= 2:
+            mr = tr.median_rect()
+            tr.vertical = (mr[3] - mr[1]) > (mr[2] - mr[0]) * 1.5 and len(norm(tr.best_text())) > 1
         start, end = tr.first - half, tr.last + half
         if len(tr.obs) < 2 or (end - start < float(c["min_duration"]) - 1e-6 and not _clean_short(tr, fps)):
             continue

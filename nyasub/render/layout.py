@@ -74,20 +74,77 @@ def _opts(cfg, code):
     return cfg.render.lang_options.get(code, {})
 
 
-def _max_chars(ly, pack, opts):
-    if ly.role == "transliteration":
-        return ly.max_chars or 48
-    return ly.max_chars or int(opts.get("line_chars") or pack.line_chars)
+def _max_chars(ly, pack, opts, style_ov=None):
+    ov = style_ov if isinstance(style_ov, dict) else {}
+    if ov.get("no_wrap"):
+        return 999
+    base = (ly.max_chars or 48) if ly.role == "transliteration" else (ly.max_chars or int(opts.get("line_chars") or pack.line_chars))
+    sc = ov.get("size_scale")
+    if isinstance(sc, (int, float)) and 0.4 <= sc <= 2.5 and sc != 1.0:
+        return max(6, int(round(base / sc)))
+    return base
 
 
-def build(cues, profile, cfg, src_code, tokens=None):
-    """tokens：{cue_id: {"orig": 注音词, "tr": {语言: 注音词}}}，来自 annotate 步骤；没有就不注音。"""
+def _rect_union(rects):
+    return [min(r[0] for r in rects), min(r[1] for r in rects),
+            max(r[2] for r in rects), max(r[3] for r in rects)]
+
+
+def _resolve_ocr_near(cue, ocr_rects, span=None):
+    """为 onscreen=True 的台词/旁白自动解析要绑定的原画面硬字幕框。
+    span=(t0, t1) 时优先取与该段时间重叠的来源框；找不到再退回整条来源框并集。"""
+    if not ocr_rects or not cue.get("onscreen"):
+        return None
+    if cue.get("near") is False or cue.get("near") == "bottom":
+        return None
+    cands = []
+    for sid in cue.get("sources") or []:
+        b = ocr_rects.get(sid)
+        if b and _rect_box(b.get("rect")):
+            cands.append(b)
+    if not cands:
+        return None
+    if span is not None and len(cands) > 1:
+        t0, t1 = span
+        hit = [b for b in cands if min(b["end"], t1) - max(b["start"], t0) > 0.1]
+        if hit:
+            cands = hit
+    rects = [_rect_box(b["rect"]) for b in cands]
+    if len(rects) == 1:
+        return rects[0]
+    # 两个相邻来源框取并集；更多框时取最大主框避免跨屏拉扯
+    if len(rects) == 2:
+        return _rect_union(rects)
+    return max(rects, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+
+
+def _trim_sequential_telops(items):
+    """同位置连续交替的硬字幕台词（淡出/OCR 尾影造成 <=0.8s 短重叠）：
+    把前一条的结束时间修剪到后一条开始，避免后一条被前一条的尾影顶到头顶。"""
+    telops = [it for it in items if it.get("telop_bound") and it.get("near")]
+    telops.sort(key=lambda x: (x["start"], x["end"]))
+    for i, a in enumerate(telops):
+        ra = a["near"]
+        for b in telops[i + 1:]:
+            if b["start"] >= a["end"]:
+                break
+            rb = b["near"]
+            ov_t = min(a["end"], b["end"]) - max(a["start"], b["start"])
+            if 0 < ov_t <= 0.8 and b["start"] > a["start"] + 0.3 and b["end"] > a["end"] + 0.3:
+                if min(ra[2], rb[2]) > max(ra[0], rb[0]) and min(ra[3], rb[3]) > max(ra[1], rb[1]):
+                    a["end"] = b["start"]
+                    break
+
+
+def build(cues, profile, cfg, src_code, tokens=None, ocr_rects=None):
+    """tokens：{cue_id: {"orig": 注音词, "tr": {语言: 注音词}}}，来自 annotate 步骤；没有就不注音。
+    ocr_rects：{oid: {"start", "end", "rect", ...}}，传入时为 onscreen 台词自动绑定对应画面字框。"""
     targets = [lang.canonical(t) for t in cfg.project.targets]
     seen = {}  # (layout_name, orig_layer_idx) → set()，用于 scope = first
     all_items = []
     for cue in sorted(cues, key=lambda c: c["start"]):
-        all_items += _expand(cue, profile, cfg, src_code, targets, (tokens or {}).get(cue.get("id"), {}), seen)
-    # 停靠 / 贴原文旁 / 手动放过位置 / 跟着画面字 / 手动竖排的字幕各放各的，不参与“后一句开始时前一句结束”
+        all_items += _expand(cue, profile, cfg, src_code, targets, (tokens or {}).get(cue.get("id"), {}), seen, ocr_rects=ocr_rects)
+    # 双轨模型：画面附着层（贴原文旁 / 绑定硬字幕的 telop / 停靠 / 手动拖过位置 / 竖排）不进纯声道流的 _resolve_overlaps
     is_fixed = lambda m: bool(
         m.get("placement") != "bottom"
         or m.get("pos")
@@ -96,6 +153,7 @@ def build(cues, profile, cfg, src_code, tokens=None):
         or m.get("align") is not None
     )
     fixed = [m for m in all_items if is_fixed(m)]
+    _trim_sequential_telops(fixed)
     bottom = _extend_short(
         _resolve_overlaps([m for m in all_items if not is_fixed(m)], merge=profile.simultaneous == "merge"),
         profile.min_duration,
@@ -176,7 +234,7 @@ def _screens(pack, text, maxc, max_lines):
     return [s[i:i + max_lines] for s in screens for i in range(0, len(s), max_lines)] or [[]]
 
 
-def _expand(cue, profile, cfg, src_code, targets, tok, seen):
+def _expand(cue, profile, cfg, src_code, targets, tok, seen, ocr_rects=None):
     """一条字幕 → 一条或几条（按“｜”或按长度拆）。
     多段字幕如果各段解析出的版式不同，按段拆成独立单段分别按各自版式排版；相同版式则整条一起排版。"""
     bars = segments.bars_ok(cue)
@@ -195,7 +253,7 @@ def _expand(cue, profile, cfg, src_code, targets, tok, seen):
             for k in range(n_seg)
         ]
         if len(set(names)) == 1:
-            return [] if names[0] is None else _expand_with_layout(cue, names[0], profile, cfg, src_code, targets, tok, seen)
+            return [] if names[0] is None else _expand_with_layout(cue, names[0], profile, cfg, src_code, targets, tok, seen, ocr_rects=ocr_rects)
         # 各段使用了不同版式：按每段的时间拆成单段分别套用各自版式
         orig_ps = segments.pieces(cue["orig"]["text"])
         parts = cue.get("parts") if (cue.get("parts") and len(cue.get("parts")) == n_seg) else segments.proportional(cue)
@@ -222,16 +280,16 @@ def _expand(cue, profile, cfg, src_code, targets, tok, seen):
             )
             for drop_k in ("parts", "parts_type", "parts_show", "parts_layout", "parts_onscreen"):
                 sub.pop(drop_k, None)
-            out += _expand_with_layout(sub, names[k], profile, cfg, src_code, targets, tok, seen)
+            out += _expand_with_layout(sub, names[k], profile, cfg, src_code, targets, tok, seen, ocr_rects=ocr_rects)
         return out
 
     lname = resolve_layout_name(profile, cue.get("type"), cue.get("layout"))
     if lname is None:
         return []
-    return _expand_with_layout(cue, lname, profile, cfg, src_code, targets, tok, seen)
+    return _expand_with_layout(cue, lname, profile, cfg, src_code, targets, tok, seen, ocr_rects=ocr_rects)
 
 
-def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, seen):
+def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, seen, ocr_rects=None):
     """在确定版式下把一条字幕展开成 1 条或多条排版条目。"""
     lcfg = cfg.render.layout(layout_name)
     layers = resolve_layers(lcfg, src_code, targets, label=layout_name)
@@ -291,10 +349,16 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
         eff_v = False
     else:
         eff_v = None
-    eff_near = _near(cue) or (_rect(cue) if placement == "near" else None)
+    explicit_near = _near(cue)
+    auto_telop_near = None
+    if placement != "near" and not explicit_near and not _pos(cue) and eff_align is None:
+        auto_telop_near = _resolve_ocr_near(cue, ocr_rects)
+    eff_near = explicit_near or (_rect(cue) if placement == "near" else auto_telop_near)
+    telop_bound = bool(placement != "near" and (explicit_near or auto_telop_near))
     ass_layer = 1 if placement == "near" else 0
     kind = "info" if placement == "near" else "main"
 
+    style_ov = cue.get("style_override") if isinstance(cue.get("style_override"), dict) else None
     # placement == "near"：整块贴在画面字旁，不按 max_lines 切分成多屏（与旧说明文字行为一致）
     if placement == "near":
         lys, lidxs = [], []
@@ -307,7 +371,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
             if ly.role == "transliteration":
                 lines = [shown]
             else:
-                lines = pack.wrap(shown, _max_chars(ly, pack, opts) + 4)
+                lines = pack.wrap(shown, _max_chars(ly, pack, opts, style_ov) + 4)
             words = tok.get("orig") if key == "orig" else tok.get("tr", {}).get(key)
             dec = _decorate(lines, ly, code, words, seen.setdefault((layout_name, orig_idx), set()), profile)
             if dec:
@@ -319,7 +383,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
             "start": cue["start"], "end": cue["end"], "kind": kind, "placement": placement,
             "layout": layout_name, "type": cue.get("type"), "cue": cue.get("id"),
             "pos": _pos(cue), "near": eff_near, "rect": _rect(cue),
-            "vertical": eff_v, "align": eff_align, "text_align": eff_ta,
+            "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
             "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
             "text": first_shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
             "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
@@ -333,7 +397,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
     p_pieces = [p for p in p_text.split("｜") if p.strip()] or [p_text]
     groups = []  # [(piece_index, [主图层行])]
     for k, piece in enumerate(p_pieces):
-        chunks = _screens(p_pack, p_pack.display(piece, p_opts), _max_chars(p_ly, p_pack, p_opts), profile.max_lines)
+        chunks = _screens(p_pack, p_pack.display(piece, p_opts), _max_chars(p_ly, p_pack, p_opts, style_ov), profile.max_lines)
         groups += [(k, g) for g in chunks]
     weights = [max(1, sum(len(l) for l in g)) for _, g in groups]
 
@@ -355,7 +419,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
         if ly.role == "transliteration":
             per_layer.append([[p] if p else [] for p in parts])  # 先保留原文，下面再转写
         else:
-            per_layer.append([pack.wrap(p, _max_chars(ly, pack, opts))[: profile.max_lines] if p else [] for p in parts])
+            per_layer.append([pack.wrap(p, _max_chars(ly, pack, opts, style_ov))[: profile.max_lines] if p else [] for p in parts])
 
     parts = cue.get("parts") if bars else None
     if parts and len(parts) == len(p_pieces):
@@ -379,13 +443,19 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
                 lidxs.append(orig_idx)
         if lys:
             typ = (seg_type[groups[gi][0]] if seg_type and n_seg else None) or cue.get("type")
+            seg_on = bool(pon[groups[gi][0]]) if (pon is not None and n_seg) else bool(cue.get("onscreen", False))
+            seg_near = explicit_near
+            seg_telop_bound = bool(explicit_near)
+            if not seg_near and auto_telop_near and seg_on:
+                seg_near = _resolve_ocr_near(cue, ocr_rects, span=(t0, t0 + d)) or auto_telop_near
+                seg_telop_bound = bool(seg_near)
             out.append({
                 "start": round(t0, 3), "end": round(t0 + d, 3), "kind": kind, "placement": placement,
                 "layout": layout_name, "type": typ, "cue": cue.get("id"),
-                "pos": _pos(cue), "near": eff_near, "rect": _rect(cue),
-                "vertical": eff_v, "align": eff_align, "text_align": eff_ta,
+                "pos": _pos(cue), "near": seg_near, "rect": _rect(cue), "telop_bound": seg_telop_bound,
+                "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
                 "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
-                "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
+                "sources": cue.get("sources", []), "onscreen": seg_on,
             })
         t0 += d
     return out

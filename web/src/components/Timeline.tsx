@@ -56,6 +56,7 @@ interface Props {
   // 参考轨（字幕 / 画面字 / 语音）上右键：以这一块新建一条关联的字幕 / 并入选中的字幕
   onSourceCue?: (c: Candidate) => void;
   onSourceAttach?: (c: Candidate, cueId: string, replace?: boolean) => void;
+  onOcrAvoid?: (oid: string, avoid: boolean | null) => void;
   refLanes?: boolean;                      // 显示参考轨（字幕 / 画面字 / 语音 / 原文）；false = 只留波形和译文
   onToggleRef?: () => void;
 }
@@ -496,6 +497,21 @@ export function Timeline(p: Props) {
             <button title="复制这一块的文字，可以贴到已有的字幕里" onClick={close(() => copyText(c.text))}>⧉ 复制文字</button>
             {used && used !== p.selected && <button onClick={close(() => p.onSelect(used))}>选中用到它的字幕 #{used}</button>}
             <button onClick={close(() => p.onSeek(c.start))}>▶ 跳到这里</button>
+            {c.id.startsWith("o") && p.onOcrAvoid && (
+              <>
+                <div className="dim" style={{ marginTop: 4, borderTop: "1px solid var(--ln)", paddingTop: 4 }}>
+                  字幕避让：{c.avoid_override === true ? "强制避让" : c.avoid_override === false ? "不避让" : c.avoiding ? "自动（避让中）" : "自动（不避让）"}
+                </div>
+                <div className="row" style={{ gap: 4, padding: "2px 6px 4px" }}>
+                  <button className={c.avoid_override === undefined ? "on" : ""} style={{ flex: 1, textAlign: "center", padding: "3px 6px" }}
+                          onClick={close(() => p.onOcrAvoid?.(c.id, null))}>自动</button>
+                  <button className={c.avoid_override === true ? "on" : ""} style={{ flex: 1, textAlign: "center", padding: "3px 6px" }}
+                          onClick={close(() => p.onOcrAvoid?.(c.id, true))}>避让</button>
+                  <button className={c.avoid_override === false ? "on" : ""} style={{ flex: 1, textAlign: "center", padding: "3px 6px" }}
+                          onClick={close(() => p.onOcrAvoid?.(c.id, false))}>忽略</button>
+                </div>
+              </>
+            )}
           </div>
         );
       })()}

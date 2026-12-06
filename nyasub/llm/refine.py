@@ -619,13 +619,13 @@ def _merge_into(keep, others):
     keep["end"] = round(max(e["end"] for e in all_evs), 3)
     keep["pieces"] = [p for e in all_evs for p in (e.get("pieces") or [[*e["rect"], e["text"]]])]
     keep["merged"] = [*keep.get("merged", []), *[e["id"] for e in others]]
-    if not keep.get("moving"):
-        rect = [round(v, 4) for v in _union([e["rect"] for e in all_evs])]
-        crop_rect = [round(v, 4) for v in _union([e.get("crop_rect") or e["rect"] for e in all_evs])]
-        keep["rect"] = rect
-        keep["crop_rect"] = crop_rect
-        keep["snap_rect"] = list(rect)
-        keep["zone"] = _zone(rect, keep.get("vertical"))
+    # 无论是否标记 moving，合并多行/多列时都必须同步更新几何框为并集，防止文字合并成两行而框只留在第一行
+    rect = [round(v, 4) for v in _union([e["rect"] for e in all_evs])]
+    crop_rect = [round(v, 4) for v in _union([e.get("crop_rect") or e["rect"] for e in all_evs])]
+    keep["rect"] = rect
+    keep["crop_rect"] = crop_rect
+    keep["snap_rect"] = list(rect)
+    keep["zone"] = _zone(rect, keep.get("vertical"))
 
 
 def _strip_earlier_lines(big, small):
@@ -741,11 +741,67 @@ def plan_unread(moments, unread):
     return hints
 
 
+def merge_2col_vertical_slices(events, aspect=16 / 9):
+    """识别并重组被横排 OCR 逐行横切的双列紧邻竖排小字（如「作作 / 曲詞 / 町北 / 田原」）：
+    条件：>=3 个横排短片（每片 1~2 字、宽 < 0.08）、左右边界紧密对齐（|dx| < 0.02）、
+    纵向紧密堆叠（相邻间距 <= 0.35 倍片高）、时间重叠 > 0.5s，且整体外接框呈竖排（高 > 宽*aspect*1.5）。
+    合并为 1 个 vertical=True 候选框供 VLM 整块重读，避免碎成七八块乱码。返回合并掉的条数。"""
+    from ..sources.ocr import _zone
+
+    cands = [e for e in events if not e.get("vertical") and not e.get("moving")
+             and 1 <= len(norm(e.get("text") or "")) <= 2 and (e["rect"][2] - e["rect"][0]) < 0.08]
+    if len(cands) < 3:
+        return 0
+    gone = set()
+    for i, a in enumerate(cands):
+        if a["id"] in gone:
+            continue
+        grp = [a]
+        for b in cands[i + 1:]:
+            if b["id"] in gone:
+                continue
+            if min(a["end"], b["end"]) - max(a["start"], b["start"]) <= 0.5:
+                continue
+            if abs(a["rect"][0] - b["rect"][0]) < 0.02 and abs(a["rect"][2] - b["rect"][2]) < 0.02:
+                grp.append(b)
+        if len(grp) < 3:
+            continue
+        grp.sort(key=lambda e: e["rect"][1])
+        # 检查纵向紧密连续（允许轻微重叠，最大间隙 <= 0.35 倍片高）
+        tight = [grp[0]]
+        for x in grp[1:]:
+            prev = tight[-1]["rect"]
+            ph = max(prev[3] - prev[1], x["rect"][3] - x["rect"][1], 0.015)
+            if x["rect"][1] - prev[3] <= 0.35 * ph:
+                tight.append(x)
+        if len(tight) < 3:
+            continue
+        u = _union([x["rect"] for x in tight])
+        if (u[3] - u[1]) <= (u[2] - u[0]) * aspect * 1.5:
+            continue
+        keep = tight[0]
+        keep["vertical"] = True
+        _merge_into(keep, tight[1:])
+        keep["text"] = "\n".join(x["text"] for x in tight)
+        keep["lines"] = len(tight)
+        keep["score"] = min(keep.get("score", 0.5), 0.7)  # 触发 VLM 整块重读
+        keep["zone"] = _zone(keep["rect"], True)
+        gone.update(x["id"] for x in tight[1:])
+    if gone:
+        events[:] = [e for e in events if e["id"] not in gone]
+    return len(gone)
+
+
 def _refine_frames(llm, events, todo, cfg, workdir, video, size, unread=(), workers=1):
     from .client import FatalLLMError
 
     W, H = size
     aspect = W / max(1, H)
+    n_2col = merge_2col_vertical_slices(events, aspect)
+    if n_2col:
+        id_set = {e["id"] for e in events}
+        todo = [e for e in todo if e["id"] in id_set]
+        log(f"  重组被横切的双列竖排碎片：{n_2col} 块")
     width = cfg.ocr.refine_frame_width if cfg.ocr.refine_frame_width >= 1024 else 1280
     skip_small_scene = bool(getattr(cfg.ocr, "refine_skip_small_scene", False))
     regions = [g.model_dump() for g in cfg.ocr.regions]

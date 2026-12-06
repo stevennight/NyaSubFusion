@@ -25,13 +25,22 @@ type Guides = { x: number[]; y: number[] };  // 吸附到的参考线（相对�
 /** 拖动 / 微调要用的：保存、选中、画参考线。没传 onMove（只看不改的地方）就没有。 */
 interface Ctl { k: number; onMove: OnMoveSub; picked: string | null; pick: (cue: string | null) => void; setGuides: (g: Guides | null) => void }
 
-export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, onPick, hl }: {
+export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, onPick, onOcrAvoid, hl }: {
   preview: Preview | null; time: number; width: number; height: number; boxes?: Candidate[]; onMove?: OnMoveSub;
   onPick?: (cueId: string) => void;  // 在画面上点选了一条字幕（审校页跟着选中这一条）
+  onOcrAvoid?: (oid: string, avoid: boolean | null) => void;  // 点击识别框标签：切换强制避让 / 不避让 / 自动
   hl?: PreviewHl;
 }) {
   const [picked, setPicked] = useState<string | null>(null);
   const [guides, setGuides] = useState<Guides | null>(null);
+  const [boxMenu, setBoxMenu] = useState<{ b: Candidate; x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!boxMenu) return;
+    const close = () => setBoxMenu(null);
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", close);
+    return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
+  }, [boxMenu]);
   useEffect(() => {  // 点到字幕以外的地方、按 Esc：取消选中
     if (!picked) return;
     const down = (e: MouseEvent) => { if (!(e.target as HTMLElement)?.closest?.(".subs .drag")) setPicked(null); };
@@ -53,13 +62,44 @@ export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, o
     <div className="subs" style={{ left: ox, width: vw }}>
       {boxes && active(boxes, time).filter((b) => b.rect).map((b) => {
         const [x0, y0, x1, y1] = b.rect!;
+        const ov = b.avoid_override;
+        const cls = `bx${b.dropped ? " drop" : ""}${ov === true ? " avoid-on" : ov === false ? " avoid-off" : ""}`;
+        const tag = ov === true ? " · 强制避让" : ov === false ? " · 不避让" : b.avoiding ? " · 避让中" : "";
         return (
-          <div key={b.id} className={`bx ${b.dropped ? "drop" : ""}`}
+          <div key={b.id} className={cls}
                style={{ left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%` }}>
-            <i>{b.id} {b.dropped ? `丢弃：${DROP[b.dropped] ?? b.dropped}` : b.dup_of ? "与字幕重复" : `${Math.round((b.score ?? 1) * 100)}%`}</i>
+            <i className={onOcrAvoid ? "act" : undefined}
+               title={onOcrAvoid ? "点击切换该画面字的字幕避让规则（自动 / 强制避让 / 不避让）" : undefined}
+               onMouseDown={onOcrAvoid ? (e) => {
+                 e.preventDefault();
+                 e.stopPropagation();
+                 setBoxMenu({ b, x: e.clientX, y: e.clientY });
+               } : undefined}>
+              {b.id} {b.dropped ? `丢弃：${DROP[b.dropped] ?? b.dropped}` : b.dup_of ? "与字幕重复" : `${Math.round((b.score ?? 1) * 100)}%`}{tag}
+            </i>
           </div>
         );
       })}
+      {boxMenu && onOcrAvoid && (() => {
+        const b = boxMenu.b, ov = b.avoid_override;
+        const pick = (v: boolean | null) => () => { onOcrAvoid(b.id, v); setBoxMenu(null); };
+        return (
+          <div className="tl-menu bx-menu"
+               style={{ left: Math.min(boxMenu.x, window.innerWidth - 210), top: Math.min(boxMenu.y + 6, window.innerHeight - 160) }}
+               onMouseDown={(e) => e.stopPropagation()}>
+            <div className="dim">画面字 {b.id} · 字幕避让</div>
+            <button className={ov === undefined ? "on" : ""} onClick={pick(null)}>
+              {ov === undefined ? "✓ " : ""}自动（{b.avoiding && ov === undefined ? "当前避让" : "当前不避让"}）
+            </button>
+            <button className={ov === true ? "on" : ""} onClick={pick(true)}>
+              {ov === true ? "✓ " : ""}强制避让（字幕让开此框）
+            </button>
+            <button className={ov === false ? "on" : ""} onClick={pick(false)}>
+              {ov === false ? "✓ " : ""}不避让（允许字幕压过）
+            </button>
+          </div>
+        );
+      })()}
       {items.map((it, i) => (
         <Main key={`${it.cue ?? i}-${it.start}`} it={it} preview={preview} k={k} ctl={ctl} hl={hl} />
       ))}

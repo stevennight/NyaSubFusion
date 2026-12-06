@@ -58,6 +58,8 @@ export const api = {
   insertCue: (pid: string, body: { start: number; end: number; orig?: string }) => call<EditResult>(`/api/projects/${pid}/cues`, json("POST", body)),
   // 被丢弃 / 没用上的画面字恢复成一条字幕（带位置；配了大模型会顺手翻译，note 是没翻成的原因）
   restoreOcr: (pid: string, oid: string) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/ocr/${oid}/restore`, json("POST", {})),
+  setOcrAvoid: (pid: string, oid: string, avoid: boolean | null) =>
+    call<EditResult>(`/api/projects/${pid}/ocr/${oid}/avoid`, json("PATCH", { avoid })),
   // 时间轴右键：以一块来源（字幕 / 画面字 / 语音）新建关联的字幕；并入一条字幕
   cueFromSource: (pid: string, sid: string) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/sources/${sid}/cue`, json("POST", {})),
   attachSource: (pid: string, cid: string, sid: string, mode?: "replace") =>

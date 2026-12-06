@@ -51,9 +51,24 @@ export interface Candidate {
   rect?: [number, number, number, number]; score?: number; zone?: string; crop?: string;
   dropped?: string; dup_of?: string[];
   ruby_of?: string;   // 振假名：标在这条画面字上的注音
+  avoiding?: boolean;       // 当前是否作为避让障碍物生效
+  avoid_override?: boolean; // 人工覆写：true = 强制避让，false = 强制不避让，undefined = 自动
 }
 
 export interface FusedItem extends Candidate { src: "subs" | "telop" | "info" | "asr"; asr_hint?: string; ocr_score?: number }
+
+export interface StyleOverride {
+  size_scale?: number | null;  // 字号缩放倍率（0.5 ~ 2.0）
+  max_rows?: number | null;    // 竖排单列最大字数（调高可拉长单列避免分列）
+  no_wrap?: boolean | null;    // 横排禁止自动折行（仅保留手动换行）
+  color?: string | null;       // #RRGGBB
+  outline?: number | null;     // 描边粗细
+  shadow?: number | null;      // 阴影深度
+  box?: boolean | null;        // 底色框开/关
+  box_color?: string | null;
+  box_opacity?: number | null;
+  font?: string | null;        // 覆盖字体名
+}
 
 export interface Cue {
   id: string; start: number; end: number; type: string; sources: string[]; onscreen: boolean;
@@ -65,11 +80,12 @@ export interface Cue {
   parts_onscreen?: boolean[];
   pos?: [number, number] | null;   // 手动拖过的位置：字幕块底边中点（相对画面 0~1）  // 每段的原文是不是画面上已经有了（有就不再显示原文）
   show_orig?: "on" | "off" | null;  // 手动指定原文显示 / 不显示（null = 自动）
-  near?: [number, number, number, number] | null;  // 台词 / 旁白跟着画面上哪块字显示（那块字的框）；null = 底部
+  near?: [number, number, number, number] | "bottom" | null;  // 台词 / 旁白跟着画面上哪块字显示；null=自动（有硬字幕时跟随），"bottom"=强制底部
   vertical?: boolean | null;                       // 手动指定竖排 / 横排（null = 自动）
   align?: number | null;                           // 画面停靠位置（九宫格 1-9；null = 自动）
   text_align?: "start" | "center" | "end" | null;  // 独立的文字对齐（横排：左/中/右，竖排：顶/中/底；null = 默认）
   layout?: string | null;                          // 手动指定的版式（null = 按类型映射）
+  style_override?: StyleOverride | null;           // 单条轻量样式与高度微调（不污染全局样式表）
   parts_type?: (string | null)[] | null;        // 每段单独的类型（null = 跟随整条）
   parts_show?: ("on" | "off" | null)[] | null;  // 每段单独指定原文显示 / 不显示
   parts_layout?: (string | null)[] | null;      // 每段单独指定的版式（null = 跟随整条）

@@ -358,6 +358,116 @@ def _staggered(a, b, shift=0.8):
     return mid_diff >= shift
 
 
+def _is_ruby_like(top_e, bot_e):
+    """顶部短纯假名小字（如振假名「はたたがみ」/「まつろ」在汉字上方）：不并入卡片正文。"""
+    t = norm(top_e.get("text") or "")
+    if not t or len(t) > 8:
+        return False
+    ha = top_e["rect"][3] - top_e["rect"][1]
+    hb = bot_e["rect"][3] - bot_e["rect"][1]
+    if ha >= 0.6 * max(hb, 1e-4):
+        return False
+    return all("\u3040" <= ch <= "\u30FF" or ch in "ー・" for ch in t)
+
+
+def _group_layout_cards(ocr_events):
+    """版面卡片聚类（空间版面结构与时间渐显解耦）：
+    - 仅合并“空间紧邻（对齐 + 净距 <= 0.35×字高/字宽）且同生同灭（|Δstart|<=0.35s 且 |Δend|<=0.35s）”的静态画面字，
+      在进入 fuse 分类前先合成一张完整卡片（防止同一张卡的上行判 info、下行判 telop 被撕裂）；
+    - 先后出现但同灭的（逐行渐显）保持各自独立事件，不提前合并剧透；
+    - 空间相隔较远的（如地图多地标）绝不合并；合并后文字严格按几何阅读顺序（横排自上而下，竖排自右向左）拼接。"""
+    if len(ocr_events) < 2:
+        return ocr_events
+    n = len(ocr_events)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        a = ocr_events[i]
+        if a.get("moving") or a.get("ruby_of"):
+            continue
+        for j in range(i + 1, n):
+            b = ocr_events[j]
+            if b.get("moving") or b.get("ruby_of"):
+                continue
+            if bool(a.get("vertical")) != bool(b.get("vertical")):
+                continue
+            if abs(a["start"] - b["start"]) > 0.35 or abs(a["end"] - b["end"]) > 0.35:
+                continue
+            ra, rb = a["rect"], b["rect"]
+            if not a.get("vertical"):
+                ha, hb = ra[3] - ra[1], rb[3] - rb[1]
+                hmax = max(ha, hb, 0.02)
+                ov_x = min(ra[2], rb[2]) - max(ra[0], rb[0])
+                min_w = min(ra[2] - ra[0], rb[2] - rb[0])
+                if min_w <= 0 or ov_x < 0.35 * min_w:
+                    continue
+                aligned = (abs(ra[0] - rb[0]) < 0.04
+                           or abs((ra[0] + ra[2]) / 2 - (rb[0] + rb[2]) / 2) < 0.05
+                           or abs(ra[2] - rb[2]) < 0.04)
+                if not aligned:
+                    continue
+                top_e, bot_e = (a, b) if (ra[1] + ra[3]) <= (rb[1] + rb[3]) else (b, a)
+                vgap = bot_e["rect"][1] - top_e["rect"][3]
+                if not (-0.5 * min(ha, hb) <= vgap <= 0.35 * hmax):
+                    continue
+                if _is_ruby_like(top_e, bot_e):
+                    continue
+            else:
+                wa, wb = ra[2] - ra[0], rb[2] - rb[0]
+                wmax = max(wa, wb, 0.015)
+                ov_y = min(ra[3], rb[3]) - max(ra[1], rb[1])
+                min_h = min(ra[3] - ra[1], rb[3] - rb[1])
+                if min_h <= 0 or ov_y < 0.35 * min_h:
+                    continue
+                aligned = abs(ra[1] - rb[1]) < 0.05 or abs(ra[3] - rb[3]) < 0.05
+                if not aligned:
+                    continue
+                left_e, right_e = (a, b) if (ra[0] + ra[2]) <= (rb[0] + rb[2]) else (b, a)
+                hgap = right_e["rect"][0] - left_e["rect"][2]
+                if not (-0.5 * min(wa, wb) <= hgap <= 0.35 * wmax):
+                    continue
+            ra_id, rb_id = find(i), find(j)
+            if ra_id != rb_id:
+                parent[rb_id] = ra_id
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(ocr_events[i])
+
+    out = []
+    for members in groups.values():
+        if len(members) == 1:
+            out.append(members[0])
+            continue
+        vert = bool(members[0].get("vertical"))
+        if vert:
+            members.sort(key=lambda e: -(e["rect"][0] + e["rect"][2]) / 2)
+        else:
+            members.sort(key=lambda e: ((e["rect"][1] + e["rect"][3]) / 2, e["rect"][0]))
+        head = dict(members[0])
+        head["start"] = round(min(e["start"] for e in members), 3)
+        head["end"] = round(max(e["end"] for e in members), 3)
+        head["rect"] = [
+            round(min(e["rect"][0] for e in members), 4),
+            round(min(e["rect"][1] for e in members), 4),
+            round(max(e["rect"][2] for e in members), 4),
+            round(max(e["rect"][3] for e in members), 4),
+        ]
+        head["text"] = "\n".join(e["text"] for e in members if e.get("text"))
+        head["lines"] = sum(e.get("lines") or 1 for e in members)
+        head["score"] = round(sum(e.get("score", 1.0) for e in members) / len(members), 3)
+        head["merged"] = [*(head.get("merged") or []), *[e["id"] for e in members[1:]]]
+        out.append(head)
+    out.sort(key=lambda e: (e["start"], e["rect"][1]))
+    return out
+
+
 def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     """m 是 FusionCfg 的 dict，pack 是源语言的语言包。"""
     dup_th, asr_th = m["dup_similarity"], m["asr_match_similarity"]
@@ -367,7 +477,7 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     ocr_all = ocr_events
     _drop_vlm_dups(ocr_events)
     _drop_misread(ocr_events, pack)
-    ocr_events = _join_split(_split_supers([e for e in ocr_events if not e.get("dropped")], pack))
+    ocr_events = _group_layout_cards(_join_split(_split_supers([e for e in ocr_events if not e.get("dropped")], pack)))
 
     asr = [a for a in asr if not any(h in a["text"] for h in pack.hallucinations)
            and not (a.get("no_speech", 0) > 0.6 and a.get("logprob", 0) < -1.0)]
@@ -394,7 +504,14 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         #   必须与某条字幕整条几乎完全一致且问号一致才硬去重，否则放行交给 organize 大模型按语义判断。
         if len(norm(e["text"])) >= 6:
             q_ok = (not bc) or any(("?" in c["text"] or "？" in c["text"]) == q_e for c in near)
-            is_dup = bool(near and q_ok and (best >= dup_th or sim(e["text"], said) >= dup_th)
+            et, st = norm(e["text"]), norm(said)
+            # 非底部居中的短说明/人名/地名牌（如「四十物 正子さん」「山口県 長門市」）若只是长旁白里的一个小片段，
+            # 它本身是独立画面说明条而不是整句台词硬字幕，不按 dup_of 吞掉（交给 organize 决定是否出说明卡）
+            short_card_in_long_sub = (
+                e.get("kind") == "caption" and not bc and len(et) <= 12 and len(st) > 0 and len(et) < 0.45 * len(st)
+            )
+            is_dup = bool(near and q_ok and not short_card_in_long_sub
+                          and (best >= dup_th or sim(e["text"], said) >= dup_th)
                           and _mostly_said(e["text"], said, strict=not bc))
         else:
             is_dup = any(full_sim(e["text"], c["text"]) >= dup_th and ("?" in c["text"] or "？" in c["text"]) == q_e

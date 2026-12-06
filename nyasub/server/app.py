@@ -1514,8 +1514,14 @@ def create_app(token: str | None = None) -> FastAPI:
         fused = res.get("fuse") or {}
         marks = fused.get("ocr_marks", {})
         used = {s for c in cues for s in c.get("sources", [])}  # 手动恢复了的不再标成丢弃
+        edits = EditStore(run.proj).load()
+        avoid_ov = edits.get("ocr_avoid") or {}
+        avoiding = {b["id"] for b in boxes if b.get("id") and not b.get("vertical")}
         # 振假名（并到了下面那条画面字上）：融合结果是旧的、还没标上的也标成丢弃
-        ocr = [dict(e, **({} if e["id"] in used else {**marks.get(e["id"], {}), **({"dropped": "ruby"} if e.get("ruby_of") else {})}))
+        ocr = [dict(e,
+                    **({} if e["id"] in used else {**marks.get(e["id"], {}), **({"dropped": "ruby"} if e.get("ruby_of") else {})}),
+                    avoiding=e["id"] in avoiding,
+                    **({"avoid_override": avoid_ov[e["id"]]} if e["id"] in avoid_ov else {}))
                for e in res.get("ocr_refine") or []]
         return {
             "meta": res.get("probe"), "src": run.src, "targets": [lang.canonical(t) for t in run.cfg.project.targets],
@@ -1524,9 +1530,9 @@ def create_app(token: str | None = None) -> FastAPI:
             "ocr": ocr, "asr": (run._asr_fixed(res.get("asr")) or {}).get("segments", []),
             "fused": {"items": fused.get("items", []), "stats": fused.get("stats")},
             "cues": cues, "tokens": tokens, "glossary": (res.get("translate") or {}).get("glossary"),
-            "edits": EditStore(run.proj).load(), "history": EditStore(run.proj).depth(),
+            "edits": edits, "history": EditStore(run.proj).depth(),
             # 重新翻译后对不上、没有套用的手动修改（审校页列出来让用户重做）
-            "orphans": [rebase.describe(o) for o in EditStore(run.proj).load().get("orphans", [])],
+            "orphans": [rebase.describe(o) for o in edits.get("orphans", [])],
         }
 
     @app.get("/api/projects/{pid}/preview")
@@ -1541,7 +1547,8 @@ def create_app(token: str | None = None) -> FastAPI:
         prof = next((p for p in profs if p.name == profile), None) or (profs[0] if profs else None)
         if not prof or not run.src:
             return {"profile": None, "items": []}
-        items = layout.build(cues, prof, run.cfg, run.src, tokens)
+        ocr_rects = {b["id"]: b for b in boxes if b.get("id")}
+        items = layout.build(cues, prof, run.cfg, run.src, tokens, ocr_rects=ocr_rects)
         px, py, used, placed = ass.place(items, prof, run.cfg.render.styles, aspect, boxes, fallback=run.cfg.render.fallback_style)
         out = []
         for p in placed:
@@ -1862,6 +1869,24 @@ def create_app(token: str | None = None) -> FastAPI:
         """被丢弃 / 没用上的画面字恢复成一条字幕（已经用在字幕里的不行）。"""
         return _cue_from_source(pid, oid, refuse_used=True)
 
+    @app.patch("/api/projects/{pid}/ocr/{oid}/avoid")
+    def set_ocr_avoid(pid: str, oid: str, body: dict = Body(...)):
+        """手动设置单个画面字的避让策略：{"avoid": true（强制避让）| false（强制不避让）| null（自动）}。"""
+        avoid = body.get("avoid")
+        if avoid is not None and not isinstance(avoid, bool):
+            raise HTTPException(400, "avoid 必须是 true / false / null")
+        _, proj = project_paths(pid)
+        store = EditStore(proj)
+        edits = store.set_ocr_avoid(oid, avoid)
+        run = make_run(pid)
+        run.load_state()
+        cues, _, _, boxes = run.render_context()
+        return {"cue": None, "tokens": None, "history": store.depth(),
+                "patch": {"order": [c["id"] for c in cues], "cues": [], "tokens": {},
+                          "hardsub": boxes, "history": store.depth(),
+                          "orphans": [rebase.describe(o) for o in edits.get("orphans", [])],
+                          "sources_changed": True}}
+
     @app.post("/api/projects/{pid}/cues/{cid}/attach")
     def attach_source(pid: str, cid: str, body: dict = Body(...)):
         """把时间轴上的一块来源并入这条字幕（{"source": id}）：原文按时间先后接上它的文字（另起一屏），
@@ -1943,8 +1968,18 @@ def create_app(token: str | None = None) -> FastAPI:
         before = store.load()
         if (store.undo() if action == "undo" else store.redo()) is None:
             raise HTTPException(400, "没有可以撤销的修改" if action == "undo" else "没有可以重做的修改")
-        change = describe_change(before, store.load(), undone=action == "undo")
+        after = store.load()
+        change = describe_change(before, after, undone=action == "undo")
         res = _edit_result(pid, change["id"])
+        if before.get("ocr_avoid") != after.get("ocr_avoid"):
+            res["patch"]["sources_changed"] = True
+            oid = change.pop("oid", None)
+            if oid and change.get("at") is None:
+                run = make_run(pid)
+                run.load_state()
+                ev = next((e for e in (run.results.get("ocr_refine") or []) if e["id"] == oid), None)
+                if ev:
+                    change["at"] = ev["start"]
         if change["id"] and res["cue"] is None:  # 那一条已经不在了（被拆分 / 合并掉）：只跳时间
             change["id"] = None
         return {**res, "changed": change}

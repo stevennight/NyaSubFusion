@@ -154,3 +154,61 @@ def test_retranslate_batch_uses_full_context(tmp_path, monkeypatch):
     assert "歌曲/插曲歌词" in captured["system"]
     assert "前文旁白" in captured["user"] and "后文台词" in captured["user"]
     assert "鲷鱼灯车" in captured["user"] and "Umbrella" in captured["user"]
+
+
+def test_ocr_avoid_store_undo_and_rebase(tmp_path):
+    """手动设置画面字避让覆写支持撤销/重做、描述变更，且重译 rebase 后保留。"""
+    from nyasub.core import edits, rebase
+
+    st = edits.Store(tmp_path)
+    before = st.load()
+    after = st.set_ocr_avoid("o92", True)
+    assert after["ocr_avoid"] == {"o92": True}
+    ch = edits.describe_change(before, after, undone=False)
+    assert "o92" in ch["what"] and ch.get("oid") == "o92"
+
+    # 切换成 False（强制不避让），再撤销回 True
+    st.set_ocr_avoid("o92", False)
+    assert st.load()["ocr_avoid"] == {"o92": False}
+    st.undo()
+    assert st.load()["ocr_avoid"] == {"o92": True}
+
+    # rebase 时保留 ocr_avoid
+    rebased, _, _ = rebase.rebase(st.load(), [])
+    assert rebased.get("ocr_avoid") == {"o92": True}
+
+    # 设回 None（恢复自动）则清理该键
+    st.set_ocr_avoid("o92", None)
+    assert "ocr_avoid" not in st.load()
+
+
+def test_hardsub_boxes_only_active_cues_and_overrides(tmp_path):
+    """未生成字幕的融合画面字不再触发避让；存活字幕引用、dup_of 与手动覆写按规则生效。"""
+    from nyasub.core.pipeline import Run
+
+    run = object.__new__(Run)
+    run.proj = tmp_path
+    ocr_events = [
+        {"id": "o1", "start": 1.0, "end": 4.0, "rect": [0.2, 0.8, 0.8, 0.9], "vertical": False},  # 融合留了但 organize 丢弃
+        {"id": "o2", "start": 5.0, "end": 8.0, "rect": [0.2, 0.8, 0.8, 0.9], "vertical": False},  # 有存活字幕引用
+        {"id": "o3", "start": 9.0, "end": 12.0, "rect": [0.2, 0.8, 0.8, 0.9], "vertical": False},  # 与内封字幕重复 dup_of
+        {"id": "o4", "start": 13.0, "end": 16.0, "rect": [0.1, 0.2, 0.2, 0.8], "vertical": True},  # 丢弃且竖排
+    ]
+    fused = {
+        "items": [{"id": "o1", "src": "info"}, {"id": "o2", "src": "telop"}],
+        "ocr_marks": {"o3": {"dup_of": ["s1"]}, "o4": {"dropped": "scene"}},
+    }
+    cues = [{"id": "q1", "sources": ["o2"]}]
+
+    # 1. 默认：只避让存活字幕用到的 o2 与真硬字幕重复的 o3；未生成字幕的 o1 不再避让
+    boxes = run._hardsub_boxes(ocr_events, fused, cues=cues)
+    assert [b["id"] for b in boxes] == ["o2", "o3"]
+
+    # 2. 手动覆写：强制避让 o4（即使原本丢弃且竖排）、强制忽略 o3（即使 dup_of）
+    boxes_ov = run._hardsub_boxes(ocr_events, fused, cues=cues, avoid_overrides={"o4": True, "o3": False})
+    assert [b["id"] for b in boxes_ov] == ["o2", "o4"]
+    assert boxes_ov[1]["vertical"] is False
+
+    # 3. 融合调试阶段（cues=None）：仍回退到 fused["items"] + dup_of
+    boxes_dbg = run._hardsub_boxes(ocr_events, fused, cues=None, avoid_overrides={})
+    assert [b["id"] for b in boxes_dbg] == ["o1", "o2", "o3"]

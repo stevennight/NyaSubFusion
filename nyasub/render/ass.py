@@ -5,6 +5,8 @@
 - 台词只在真的会撞上原画面硬字幕（或已放好的说明译文）时才往上让。
 - 说明类画面字的译文贴在原文旁边；原文竖排、译文是中文 / 日文的也竖排（一个字一个事件，各自定位）。
 """
+import hashlib
+import json
 import re
 
 from . import fonts
@@ -266,12 +268,18 @@ def vertical_columns(text, max_rows):
 
 
 def _vertical(it, size, px, py, aspect=16 / 9):
-    """竖排译文的列和大小：贴着竖条时一列最多和原来的竖条一样高（至少 3 个字），否则按画面高度算。返回 (列, 宽, 高)。"""
-    ref = it.get("rect") or it.get("near")
-    if ref and is_vertical(ref, aspect):
-        rows = max(3, min(int((ref[3] - ref[1]) * py / (size * _ROW)), int((py - 40) / (size * _ROW))))
+    """竖排译文的列和大小：支持单条 style_override.max_rows 手动指定单列最大字数；
+    否则贴着竖条时一列最多和原来的竖条一样高（至少 3 个字），再否则按画面高度算。返回 (列, 宽, 高)。"""
+    ov = it.get("style_override") if isinstance(it.get("style_override"), dict) else {}
+    manual_rows = ov.get("max_rows")
+    if isinstance(manual_rows, (int, float)) and int(manual_rows) >= 1:
+        rows = min(int(manual_rows), max(3, int((py - 24) / (size * _ROW))))
     else:
-        rows = max(3, int((py * 0.72) / (size * _ROW)))
+        ref = it.get("rect") or it.get("near")
+        if ref and is_vertical(ref, aspect):
+            rows = max(3, min(int((ref[3] - ref[1]) * py / (size * _ROW)), int((py - 40) / (size * _ROW))))
+        else:
+            rows = max(3, int((py * 0.72) / (size * _ROW)))
     text = it.get("text") or "\n".join("\n".join(plain(l) for l in lines) for _, _, lines in it["layers"])
     cols = vertical_columns(text, rows)
     return cols, len(cols) * size * _COL, max((len(c) for c in cols), default=0) * size * _ROW
@@ -390,21 +398,272 @@ def _dock_stack(an, w, h, px, py, boxes, item, margin_h=46, margin_v=46):
     return x, y, bx0, by0
 
 
+def _overlaps_t(a, b, th=0.2):
+    return min(a["end"], b["end"]) - max(a["start"], b["start"]) > th
+
+
+def _hits_boxes(boxes, item, bx0, by0, w, h, pad_x=0, pad_y=0):
+    return [
+        b for b in boxes
+        if _overlaps_t(item, b)
+        and b["x1"] > bx0 - pad_x and b["x0"] < bx0 + w + pad_x
+        and b["bottom"] > by0 - pad_y and b["top"] < by0 + h + pad_y
+    ]
+
+
+def _clamp_box(bx0, by0, w, h, px, py, pad=8):
+    return max(pad, min(px - w - pad, bx0)), max(pad, min(py - h - pad, by0))
+
+
+def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_telop=False):
+    """2D 自由槽位排布（画面附着层：info 说明 & telop 硬字幕台词）：
+    - 竖排沿用 _info_spot 并强制画布安全钳制；
+    - 横排 telop（硬字幕台词）：优先紧贴自己硬字幕正上方（居中硬字幕保持画面正中防晃动），其次同高度左右微挪避让角落人名条，再试下方/上方；
+    - 横排 info（说明字）：综合评估下、上、右、左四个紧贴槽位的剩余空间，并预判同时间底部台词占用区，不再按 cy<0.5 一刀切往上挤。"""
+    if vertical:
+        an, x, y, bx0, by0 = _info_spot(dict(it, rect=ref_rect), True, w, h, px, py, boxes)
+        bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
+        return an, int(round(bx0)), int(round(by0)), bx0, by0
+
+    x0, y0, x1, y1 = ref_rect
+    rx0, ry0, rx1, ry1 = x0 * px, y0 * py, x1 * px, y1 * py
+    rcx, rcy = (rx0 + rx1) / 2, (ry0 + ry1) / 2
+    gap = 10
+
+    def valid(bx0, by0):
+        if by0 < 8 or by0 + h > py - 8 or bx0 < 8 or bx0 + w > px - 8:
+            return False
+        if rx0 < bx0 + w and bx0 < rx1 and ry0 < by0 + h and by0 < ry1:
+            return False
+        return not _hits_boxes(boxes, it, bx0, by0, w, h)
+
+    over_b = [bs for bs in bottom_spans if min(it["end"], bs[1]) - max(it["start"], bs[0]) > 0.2]
+    has_bottom_cue = bool(over_b)
+    bottom_band_top = py - 46 - max((bs[2] for bs in over_b), default=110)
+
+    if is_telop and abs((x0 + x1) / 2 - 0.5) < 0.10:
+        cx_pref, an_top, an_bot = px / 2, 2, 8
+    else:
+        cx_n = (x0 + x1) / 2
+        if cx_n < 0.33:
+            cx_pref, an_top, an_bot = rx0, 1, 7
+        elif cx_n > 0.67:
+            cx_pref, an_top, an_bot = rx1, 3, 9
+        else:
+            cx_pref, an_top, an_bot = rcx, 2, 8
+
+    cands = []
+
+    def add_cand(pen, an, x, y):
+        bx0 = x if an % 3 == 1 else x - w / 2 if an % 3 == 2 else x - w
+        by0 = y - h if an <= 3 else y - h / 2 if an <= 6 else y
+        bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
+        if not valid(bx0, by0):
+            return
+        extra = 0.0
+        if not is_telop and has_bottom_cue and by0 + h > bottom_band_top - 8:
+            if bx0 + w > px * 0.25 and bx0 < px * 0.75:
+                extra += 80.0
+        dist_from_ref = abs((by0 + h / 2) - rcy)
+        cands.append((pen + extra + dist_from_ref * 0.05, an, bx0, by0))
+
+    if is_telop:
+        # 上半屏硬字幕优先贴下方，下半屏硬字幕优先贴正上方
+        if rcy < py * 0.5:
+            add_cand(0, an_bot, cx_pref, ry1 + gap)
+            add_cand(25, an_top, cx_pref, ry0 - gap)
+        else:
+            add_cand(0, an_top, cx_pref, ry0 - gap)
+            top_hits = _hits_boxes(boxes, it, cx_pref - w / 2, ry0 - gap - h, w, h)
+            if top_hits:
+                for sx in (max(b["x1"] for b in top_hits) + 16 + w / 2, min(b["x0"] for b in top_hits) - 16 - w / 2):
+                    if abs(sx - px / 2) <= px * 0.25:
+                        add_cand(20 + abs(sx - cx_pref) * 0.1, 2, sx, ry0 - gap)
+            add_cand(25, an_bot, cx_pref, ry1 + gap)
+        if not cands:
+            cur_y = ry0 - gap
+            for _ in range(4):
+                hs = _hits_boxes(boxes, it, cx_pref - w / 2, cur_y - h, w, h)
+                if not hs:
+                    add_cand(50, an_top, cx_pref, cur_y)
+                    break
+                cur_y = min(b["top"] for b in hs) - gap
+    else:
+        space_below = py - 12 - (ry1 + gap)
+        below_pen = 5 if (space_below >= h and (not has_bottom_cue or ry1 + gap + h < bottom_band_top - 8)) else 35
+        above_pen = 10 if rcy >= py * 0.5 else 30
+        side_pen = 12 if (has_bottom_cue and ry0 > py * 0.55) else 25
+        add_cand(below_pen, an_bot, cx_pref, ry1 + gap)
+        add_cand(above_pen, an_top, cx_pref, ry0 - gap)
+        add_cand(side_pen, 4, rx1 + 12, rcy)
+        add_cand(side_pen, 6, rx0 - 12, rcy)
+        add_cand(150, 8, px / 2, 24)
+        add_cand(160, 2, px / 2, py - 24)
+
+    if cands:
+        cands.sort(key=lambda c: c[0])
+        _, an, bx0, by0 = cands[0]
+    else:
+        an = an_top if rcy >= py * 0.5 else an_bot
+        bx0 = cx_pref if an % 3 == 1 else cx_pref - w / 2 if an % 3 == 2 else cx_pref - w
+        by0 = (ry0 - gap - h) if an <= 3 else (ry1 + gap)
+        bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
+    x = bx0 if an % 3 == 1 else bx0 + w / 2 if an % 3 == 2 else bx0 + w
+    y = by0 + h if an <= 3 else by0 + h / 2 if an <= 6 else by0
+    return an, int(round(x)), int(round(y)), bx0, by0
+
+
+def _slot_bottom(it, w, h, px, py, boxes, base=46):
+    """2D 自由槽位排布（纯声道底部台词）：
+    A. 默认底边 (mv=base)
+    B. 障碍物下方空槽（微沉贴底 mv in [12..base]，充分利用画面字下方空位而不是盲目翻越）
+    C. 底部同高度左右微挪（|dx| <= 0.24*px）
+    D. 障碍物之间或离底边最近的上方空槽（可搭配轻微左右微挪）
+    E. 顶边安全停靠（仅当实质重叠 >=0.8s 且下方/中下所有槽位均被推至画面中部以上时启用）
+    返回 (an, x_or_None, y_or_None, mv, bx0, by0)。"""
+    cx0 = px / 2
+    bx0_def = cx0 - w / 2
+    by0_def = py - base - h
+    if not _hits_boxes(boxes, it, bx0_def, by0_def, w, h, pad_x=16, pad_y=0):
+        return 2, None, None, base, bx0_def, by0_def
+
+    cands = []
+
+    def try_slot(bx0, by0, cost, explicit_x=False):
+        if by0 < 12 or by0 + h > py - 12 or bx0 < 16 or bx0 + w > px - 16:
+            return False
+        if _hits_boxes(boxes, it, bx0, by0, w, h, pad_x=16, pad_y=0):
+            return False
+        mv = int(round(py - (by0 + h)))
+        x = int(round(bx0 + w / 2)) if explicit_x else None
+        y = int(round(by0 + h)) if explicit_x else None
+        cands.append((cost, 2, x, y, mv, bx0, by0))
+        return True
+
+    conc = [b for b in boxes if _overlaps_t(it, b)]
+
+    # B. 障碍物下方空位（微沉贴底）
+    colliding_def = [b for b in conc if b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16
+                     and b["bottom"] > by0_def and b["top"] < by0_def + h]
+    if colliding_def:
+        max_bot = max(b["bottom"] for b in colliding_def)
+        for gap_y in (10, 6):
+            by0_sink = max_bot + gap_y
+            if by0_sink + h <= py - 12:
+                mv_sink = py - (by0_sink + h)
+                if try_slot(bx0_def, by0_sink, cost=15 + (base - mv_sink) * 0.6, explicit_x=False):
+                    break
+
+    # C. 底部左右微挪
+    for mv_try in (base, 20):
+        by0_try = py - mv_try - h
+        band_hits = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h]
+        if not band_hits:
+            try_slot(bx0_def, by0_try, cost=(base - mv_try) * 0.6, explicit_x=False)
+            continue
+        center_hits = [b for b in band_hits if b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
+        if center_hits:
+            for cx_cand in (min(b["x0"] for b in center_hits) - 20 - w / 2,
+                            max(b["x1"] for b in center_hits) + 20 + w / 2):
+                dx = abs(cx_cand - cx0)
+                if dx <= px * 0.24:
+                    try_slot(cx_cand - w / 2, by0_try, cost=25 + dx * 0.35 + (base - mv_try) * 0.6, explicit_x=True)
+
+    # D. 障碍物之间 / 离底边最近的上方空槽
+    cand_tops = sorted({b["top"] - 10 - h for b in conc} | {b["bottom"] + 10 for b in conc}, reverse=True)
+    for by0_try in cand_tops:
+        if by0_try < 12 or by0_try + h > py - 12:
+            continue
+        mv_try = py - (by0_try + h)
+        lift = max(0, mv_try - base)
+        mid_pen = 180 if by0_try < py * 0.45 else (60 if by0_try < py * 0.60 else 0)
+        if try_slot(bx0_def, by0_try, cost=40 + lift * 1.0 + mid_pen, explicit_x=False):
+            continue
+        hs = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h
+              and b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
+        if hs:
+            for cx_cand in (min(b["x0"] for b in hs) - 20 - w / 2,
+                            max(b["x1"] for b in hs) + 20 + w / 2):
+                dx = abs(cx_cand - cx0)
+                if dx <= px * 0.22:
+                    try_slot(cx_cand - w / 2, by0_try, cost=55 + lift * 1.0 + dx * 0.35 + mid_pen, explicit_x=True)
+
+    # E. 顶边安全停靠兜底（仅实质重叠 >=0.8s 时考虑）
+    heavy_conc = [b for b in conc if min(it["end"], b["end"]) - max(it["start"], b["start"]) >= 0.8]
+    by0_top = 24
+    if heavy_conc and not _hits_boxes(boxes, it, bx0_def, by0_top, w, h, pad_x=16, pad_y=0):
+        cands.append((340, 8, int(round(cx0)), int(round(by0_top)), int(round(py - (by0_top + h))), bx0_def, by0_top))
+
+    if cands:
+        cands.sort(key=lambda c: c[0])
+        _, an, x, y, mv, bx0, by0 = cands[0]
+        return an, x, y, mv, bx0, by0
+    mv = avoid_margin(it, boxes, base, bx0_def, bx0_def + w, h, py)
+    by0 = max(12, py - mv - h)
+    return 2, None, None, int(round(py - (by0 + h))), bx0_def, by0
+
+
+_STYLE_OV_KEYS = ("size_scale", "color", "outline", "shadow", "box", "box_color", "box_opacity", "font")
+
+
+def _derive_item_styles(items, styles: dict, used: dict, fallback: str):
+    """把单条 style_override 派生为临时 StyleCfg 注册到 used，不污染全局样式表。
+    导出 ASS 与浏览器预览自动共享同一套派生样式（含字号缩放、颜色、描边、底色框、字体）。"""
+    out = []
+    for it in items:
+        ov = it.get("style_override") if isinstance(it.get("style_override"), dict) else None
+        vis = {k: ov[k] for k in _STYLE_OV_KEYS if ov and ov.get(k) is not None} if ov else {}
+        if not vis:
+            for ly, _, _ in it["layers"]:
+                used[ly.style] = styles.get(ly.style) or styles.get(fallback) or next(iter(styles.values()))
+            out.append(it)
+            continue
+        new_layers = []
+        sig = hashlib.sha1(json.dumps(vis, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:6]
+        for ly, code, lines in it["layers"]:
+            base_name = ly.style
+            base_st = styles.get(base_name) or styles.get(fallback) or next(iter(styles.values()))
+            upd = {}
+            if "size_scale" in vis and isinstance(vis["size_scale"], (int, float)) and 0.4 <= vis["size_scale"] <= 2.5:
+                upd["size"] = max(12.0, round(base_st.size * float(vis["size_scale"]), 1))
+            if "color" in vis and isinstance(vis["color"], str) and vis["color"].strip():
+                upd["color"] = vis["color"].strip()
+            if "outline" in vis and isinstance(vis["outline"], (int, float)):
+                upd["outline"] = max(0.0, min(10.0, float(vis["outline"])))
+            if "shadow" in vis and isinstance(vis["shadow"], (int, float)):
+                upd["shadow"] = max(0.0, min(10.0, float(vis["shadow"])))
+            if "box" in vis and isinstance(vis["box"], bool):
+                upd["box"] = vis["box"]
+            if "box_color" in vis and isinstance(vis["box_color"], str) and vis["box_color"].strip():
+                upd["box_color"] = vis["box_color"].strip()
+            if "box_opacity" in vis and isinstance(vis["box_opacity"], (int, float)):
+                upd["box_opacity"] = max(0.0, min(1.0, float(vis["box_opacity"])))
+            if "font" in vis and isinstance(vis["font"], str) and vis["font"].strip():
+                upd["font"] = vis["font"].strip()
+            if upd:
+                dname = f"{base_name}_o{sig}"
+                if dname not in used:
+                    used[dname] = base_st.model_copy(update=upd)
+                new_layers.append((ly.model_copy(update={"style": dname}), code, lines))
+            else:
+                used[base_name] = base_st
+                new_layers.append((ly, code, lines))
+        out.append(dict(it, layers=new_layers))
+    return out
+
+
 def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fallback="main"):
     """算出每条字幕在 1080p 画布上的位置（导出 ASS 和界面预览共用）。
 
-    所有版式（bottom / near / dock）走同一套统一排布管线，按 near → dock → bottom 顺序占框：
-      - near（贴原文旁）与 dock（九宫格停靠）先占框，底部常规台词再按它们让开；
-      - 同停靠点时间重叠的 dock 字幕自动纵向顺延叠放；
-      - 手动拖过位置（pos）的字幕直接按锚点定位，不再避让硬字幕。
+    所有版式（bottom / near / dock）走同一套统一排布管线，按 telop_bound → near → dock → bottom 顺序占框：
+      - 画面附着层（绑定硬字幕的 telop 与 info 说明）先贴原文占框，合成联合占用区，杜绝纯声道台词插队；
+      - 底部常规台词使用 2D 自由槽位评分排布（支持障碍物下方微沉、左右微挪、空闲缝隙与顶边兜底）；
+      - 手动拖过位置（pos）的字幕按锚点定位并钳制在画布安全区内，不再飞出画面。
     """
     py = 1080
     px = int(round(py * aspect))
     used = {}
-    for it in items:
-        for ly, _, _ in it["layers"]:
-            name = ly.style
-            used[name] = styles.get(name) or styles.get(fallback) or next(iter(styles.values()))
+    items = _derive_item_styles(items, styles, used, fallback)
 
     boxes = []
     if profile.avoid_hardsub:
@@ -413,14 +672,24 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             if not b.get("vertical"):
                 boxes.append(_box(b["start"], b["end"], r[0] * px, r[2] * px, r[1] * py, r[3] * py))
 
+    # 预扫底部纯声道台词的时间段与高度，供说明字避开底部常用带
+    bottom_spans = []
+    for it in items:
+        pl = it.get("placement") or ("near" if it.get("kind") == "info" else "bottom")
+        if pl == "bottom" and not it.get("near") and not it.get("pos") and not it.get("align"):
+            rows = _rows(it, used)
+            bottom_spans.append((it["start"], it["end"], sum(r["height"] for r in rows)))
+
     def _order_key(it):
         pl = it.get("placement") or ("near" if it.get("kind") == "info" else "bottom")
-        if pl == "near" or it.get("near"):
+        if it.get("telop_bound"):
             rank = 0
-        elif pl == "dock" or it.get("align"):
+        elif pl == "near" or it.get("near"):
             rank = 1
-        else:
+        elif pl == "dock" or it.get("align"):
             rank = 2
+        else:
+            rank = 3
         return (rank, it["start"])
 
     placed = []
@@ -443,15 +712,17 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 ax, ay = it["pos"][0] * px, it["pos"][1] * py
                 bx0 = ax if an % 3 == 1 else ax - w / 2 if an % 3 == 2 else ax - w
                 by0 = ay if an >= 7 else ay - h / 2 if an >= 4 else ay - h
+                bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
             elif it.get("align"):
                 _, _, bx0, by0 = _dock_stack(it["align"], w, h, px, py, boxes, it, margin_v=margin_v)
+                bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
             elif ref_rect:
-                _, _, _, bx0, by0 = _info_spot(dict(it, rect=ref_rect), True, w, h, px, py, boxes)
+                _, _, _, bx0, by0 = _slot_near(it, ref_rect, True, w, h, px, py, boxes, bottom_spans)
             elif placement == "near":
-                bx0, by0 = (px - w) / 2, 24
+                bx0, by0 = _clamp_box((px - w) / 2, 24, w, h, px, py)
             else:
                 mv = avoid_margin(it, boxes, margin_v, px / 2 - w / 2, px / 2 + w / 2, h, py)
-                bx0, by0 = (px - w) / 2, max(8, py - mv - h)
+                bx0, by0 = _clamp_box((px - w) / 2, py - mv - h, w, h, px, py)
             if profile.avoid_hardsub or placement != "near":
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
             valign = it.get("text_align") or "start"
@@ -467,13 +738,17 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
         w = max((r["width"] for r in rows), default=0) + 12
         h = sum(r["height"] for r in rows)
 
-        if it.get("pos"):  # 手动拖过：不再自动避让硬字幕；位置按 align 锚点，文字对齐可独立覆盖
+        if it.get("pos"):  # 手动拖过：不再自动避让硬字幕，但钳制在画布安全区内防止越界
             pos_an = it.get("align") or 2
             ax, ay = it["pos"][0] * px, it["pos"][1] * py
             bx0 = ax if pos_an % 3 == 1 else ax - w / 2 if pos_an % 3 == 2 else ax - w
+            by0 = ay if pos_an >= 7 else ay - h / 2 if pos_an >= 4 else ay - h
+            bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
+            ax = bx0 if pos_an % 3 == 1 else bx0 + w / 2 if pos_an % 3 == 2 else bx0 + w
+            ay = by0 if pos_an >= 7 else by0 + h / 2 if pos_an >= 4 else by0 + h
             an, x, y = _apply_text_align(pos_an, ax, ay, bx0, w, it.get("text_align"))
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
-                           "margin_v": round(py - y), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
+                           "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             continue
 
         if it.get("align"):  # 九宫格停靠（来自版式 placement="dock" 或单条手动指定），同停靠区重叠自动顺延叠放
@@ -486,8 +761,11 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
             continue
 
-        if ref_rect:  # 贴着画面上的原文框（near 版式或手动跟随画面字）
-            an_s, x_s, y_s, bx0, by0 = _info_spot(dict(it, rect=ref_rect), is_vertical(ref_rect, aspect), w, h, px, py, boxes)
+        if ref_rect:  # 画面附着层：贴着原画面字框（info 说明或自动/手动绑定的 telop 硬字幕台词）
+            an_s, x_s, y_s, bx0, by0 = _slot_near(
+                it, ref_rect, is_vertical(ref_rect, aspect), w, h, px, py, boxes, bottom_spans,
+                is_telop=bool(it.get("telop_bound")),
+            )
             an, x, y = _apply_text_align(an_s, x_s, y_s, bx0, w, it.get("text_align"))
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
@@ -504,24 +782,20 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
             continue
 
-        # 常规底部：避让硬字幕、贴原文旁与停靠字幕，再看是否左右微挪
-        mv = avoid_margin(it, boxes, margin_v, px / 2 - w / 2, px / 2 + w / 2, h, py)
-        if mv > margin_v:
-            cx = slide_x(it, boxes, margin_v, w, h, px, py)
-            if cx is not None and abs(cx - px / 2) < mv - margin_v:
-                an, x, y = _apply_text_align(2, cx, py - margin_v, cx - w / 2, w, it.get("text_align"))
-                placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
-                               "margin_v": margin_v, "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
-                boxes.append(_box(it["start"], it["end"], cx - w / 2, cx + w / 2, py - margin_v - h, py - margin_v))
-                continue
-        if it.get("text_align") and it.get("text_align") != "center":
-            an, x, y = _apply_text_align(2, px / 2, py - mv, px / 2 - w / 2, w, it.get("text_align"))
+        # 纯声道底部台词：2D 自由槽位排布（默认底边 → 障碍物下方微沉 → 左右微挪 → 空闲缝隙/上方 → 顶边兜底）
+        an_b, x_b, y_b, mv, bx0, by0 = _slot_bottom(it, w, h, px, py, boxes, base=margin_v)
+        if x_b is not None:
+            an_b, x_b, y_b = _apply_text_align(an_b, x_b, y_b, bx0, w, it.get("text_align"))
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
-                           "margin_v": mv, "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
+                           "margin_v": mv, "rows": rows, "ruby": ruby, "an": an_b, "x": x_b, "y": y_b})
+        elif it.get("text_align") and it.get("text_align") != "center":
+            an_b, x_b, y_b = _apply_text_align(2, px / 2, py - mv, px / 2 - w / 2, w, it.get("text_align"))
+            placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
+                           "margin_v": mv, "rows": rows, "ruby": ruby, "an": an_b, "x": x_b, "y": y_b})
         else:
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": mv, "rows": rows, "ruby": ruby})
-        boxes.append(_box(it["start"], it["end"], px / 2 - w / 2, px / 2 + w / 2, py - mv - h, py - mv))
+        boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
     return px, py, used, placed
 
 

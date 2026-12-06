@@ -228,3 +228,92 @@ def test_server_config_factory_and_layouts_validation(client, sample):
 
     proj["render"]["layouts"]["off"] = {"layers": [{"role": "translation", "style": "main"}]}
     assert client.put(f"/api/projects/{pid}/config", json={"project": proj}).status_code == 400
+
+
+def test_stage_a_dual_track_and_free_slot_layout():
+    """阶段 A：onscreen 台词自动绑定硬字幕（不被非硬字幕截断、不被插队），2D 槽位优先利用下方空位，手动竖排不越界。"""
+    cfg = config.Config()
+    prof = cfg.render.profiles[0]
+    ocr_rects = {
+        "o1": {"id": "o1", "start": 1.0, "end": 6.0, "rect": [0.25, 0.90, 0.75, 0.98], "vertical": False},
+        "o2": {"id": "o2", "start": 5.6, "end": 9.0, "rect": [0.25, 0.90, 0.75, 0.98], "vertical": False},
+        "o3": {"id": "o3", "start": 10.0, "end": 15.0, "rect": [0.45, 0.66, 0.72, 0.79], "vertical": False},
+    }
+    cues = [
+        # 硬字幕台词 q1 与非硬字幕插话 q2 重叠，且与同位置下一句硬字幕 q3 有 0.4s 尾影重叠
+        {"id": "q1", "start": 1.0, "end": 6.0, "type": "dialogue", "onscreen": True, "sources": ["o1"],
+         "orig": {"lang": "ja", "text": "毎年飾ります"}, "tr": {"zh-Hans": {"text": "每年都会摆放"}}},
+        {"id": "q2", "start": 2.5, "end": 4.5, "type": "dialogue", "onscreen": False, "sources": ["c2"],
+         "orig": {"lang": "ja", "text": "そうですか"}, "tr": {"zh-Hans": {"text": "是这样吗"}}},
+        {"id": "q3", "start": 5.6, "end": 9.0, "type": "dialogue", "onscreen": True, "sources": ["o2"],
+         "orig": {"lang": "ja", "text": "私がやるんです"}, "tr": {"zh-Hans": {"text": "是我来做的"}}},
+        # 旁白 q4 遇中低位画面字 o3（下方有 ~226px 空位），应微沉落在下方而非翻越飞上半空
+        {"id": "q4", "start": 10.0, "end": 15.0, "type": "narration", "onscreen": False, "sources": ["c4"],
+         "orig": {"lang": "ja", "text": "江戸時代 昆布で結ばれた富山と北海道は\n人の行き来も盛んでした。"},
+         "tr": {"zh-Hans": {"text": "江户时代 富山与北海道因昆布结缘\n人员往来也十分频繁"}}},
+        # 竖排手动拖放接近顶边，必须钳制在画布内（y >= 8）
+        {"id": "q5", "start": 20.0, "end": 25.0, "type": "info", "onscreen": True, "sources": ["o5"],
+         "rect": [0.15, 0.05, 0.19, 0.74], "pos": [0.36, 0.35], "vertical": True,
+         "orig": {"lang": "ja", "text": "冬潮の哭けととどろく夜の宿\nのうわれを霙うつなり打たれゆく"},
+         "tr": {"zh-Hans": {"text": "冬潮轰鸣似催泣 夜宿旅舍\n雨雪打野亦打我 任其击打而去"}}},
+    ]
+    boxes = list(ocr_rects.values())
+    items = layout.build(cues, prof, cfg, "ja", ocr_rects=ocr_rects)
+    by_cue = {}
+    for it in items:
+        by_cue.setdefault(it["cue"], []).append(it)
+    # 1. q1 自动绑定 o1，不被 q2 截断，仅在 5.6s 处被同位置下一句 q3 修剪尾影
+    assert by_cue["q1"][0]["telop_bound"] is True
+    assert by_cue["q1"][0]["start"] == 1.0 and by_cue["q1"][0]["end"] == 5.6
+
+    px, py, _, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, boxes)
+    p_by = {p["item"]["cue"]: p for p in placed}
+    # 2. q1 紧贴 o1 上方，q2 避让到 q1 之上，绝不插进 o1 与 q1 之间
+    assert p_by["q1"]["y"] <= int(0.90 * py)
+    assert p_by["q2"]["margin_v"] > p_by["q1"]["margin_v"]
+    # 3. q4 利用 o3 下方空位微沉贴底，而不是翻到 mv > 300
+    assert p_by["q4"]["margin_v"] < 46
+    # 4. q5 竖排手动拖放被钳制在画布内
+    assert p_by["q5"]["vbox"][1] >= 8
+
+
+def test_stage_c_per_cue_style_override_and_height(tmp_path):
+    """阶段 C：单条样式覆盖（字号缩放、颜色、底框、竖排单列最大字数、横排不自动折行）不污染全局样式表且正常导出 ASS。"""
+    cfg = config.Config()
+    prof = cfg.render.profiles[0]
+    orig_styles = {k: v.model_copy() for k, v in cfg.render.styles.items()}
+    cues = [
+        # 横排：缩小字号 + 禁止自动折行 + 自定义颜色与底框
+        {"id": "q1", "start": 1.0, "end": 4.0, "type": "dialogue", "onscreen": False, "sources": ["c1"],
+         "orig": {"lang": "ja", "text": "とても長い台詞を一行のまま出したい"},
+         "tr": {"zh-Hans": {"text": "这是一句本来会被自动折成两行但我希望保持单行显示的较长译文"}},
+         "style_override": {"size_scale": 0.8, "no_wrap": True, "color": "#FFEE66", "box": True}},
+        # 竖排：手动拉高 max_rows=18，使 14 字保持单列而非被强行拆成两列
+        {"id": "q2", "start": 5.0, "end": 9.0, "type": "info", "onscreen": True, "sources": ["o2"],
+         "rect": [0.05, 0.40, 0.09, 0.70], "vertical": True,
+         "orig": {"lang": "ja", "text": "荘内の酒と肴 周平独言より"},
+         "tr": {"zh-Hans": {"text": "庄内的酒与下酒菜摘自周平独言"}},
+         "style_override": {"max_rows": 18, "size_scale": 0.9}},
+    ]
+    items = layout.build(cues, prof, cfg, "ja")
+    # 1. no_wrap 生效：q1 译文层仅 1 行
+    q1_item = next(it for it in items if it["cue"] == "q1")
+    tr_layer = next(lines for ly, _, lines in q1_item["layers"] if ly.role == "translation")
+    assert len(tr_layer) == 1
+
+    # 2. place 派生临时样式，不污染全局 cfg.render.styles，且 q2 竖排按 max_rows=18 保持单列
+    px, py, used, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, [])
+    assert cfg.render.styles == orig_styles
+    derived = [k for k in used if "_o" in k]
+    assert len(derived) >= 2
+    p_by = {p["item"]["cue"]: p for p in placed}
+    # q2 单列：所有字符 x 坐标相同
+    xs = {x for x, _, _ in p_by["q2"]["vchars"]}
+    assert len(xs) == 1
+
+    # 3. 导出 ASS 包含派生样式定义（含新颜色与 BorderStyle=3）
+    out_ass = tmp_path / "ov.ass"
+    ass.write(str(out_ass), items, prof, cfg.render.styles, 16 / 9, [])
+    text = out_ass.read_text(encoding="utf-8")
+    assert any(f"Style: {d}," in text for d in derived)
+    assert "&H0066EEFF" in text  # #FFEE66 -> &H0066EEFF

@@ -1831,4 +1831,88 @@ def test_prefiltered_ruby_does_not_steal_vlm_box_and_merge_maintains_rect():
     assert len(o29["pieces"]) == 2
 
 
+def test_stage_b_motion_vertical_and_merge_rect():
+    """阶段 B：
+    1. 淡入/淡出导致首尾帧位移但中段静止的字幕不再误判为 moving；真正持续滚动字幕仍判 moving；
+    2. 即使 moving=True，_merge_into 合并多行/多列时仍更新 rect 为并集；
+    3. 双列紧邻竖排横切碎片（作作/曲詞/町北/田原）重组为 1 个 vertical=True 候选框。"""
+    from nyasub.llm.refine import _merge_into, merge_2col_vertical_slices
+    from nyasub.sources.ocr import Track, _motion
+
+    # 1a. 静止淡入/淡出字幕：第 0 帧偏上、中段完全静止、最后 1 帧偏下 -> 不应判 moving
+    tr_static = Track(1, 0.0, {"rect": (100, 100, 140, 220), "text": "冬潮", "score": 0.95, "vertical": True})
+    for k in range(1, 8):
+        tr_static.add(k * 0.5, {"rect": (100, 100, 140, 700), "text": "冬潮の哭けととどろく", "score": 0.98, "vertical": True})
+    tr_static.add(4.0, {"rect": (100, 500, 140, 700), "text": "夜の宿", "score": 0.9, "vertical": True})
+    assert _motion(tr_static, (0, 0, 1920, 1080)) is None
+
+    # 1b. 真正匀速上滚的片尾字幕 -> 应判 moving
+    tr_scroll = Track(2, 0.0, {"rect": (600, 900, 1000, 940), "text": "制作 著作", "score": 0.95, "vertical": False})
+    for k in range(1, 9):
+        y = 900 - k * 45
+        tr_scroll.add(k * 0.5, {"rect": (600, y, 1000, y + 40), "text": "制作 著作", "score": 0.95, "vertical": False})
+    assert _motion(tr_scroll, (0, 0, 1920, 1080)) is not None
+
+    # 2. moving=True 时 _merge_into 依然更新 rect 并集
+    a = {"id": "o319", "start": 10.0, "end": 18.0, "rect": [0.048, 0.142, 0.102, 0.938], "text": "こいし", "vertical": True, "moving": True}
+    b = {"id": "o320", "start": 10.0, "end": 18.0, "rect": [0.105, 0.150, 0.156, 0.876], "text": "死んだ父さま", "vertical": True}
+    _merge_into(a, [b])
+    assert a["rect"] == [0.048, 0.142, 0.156, 0.938]
+
+    # 3. 双列竖排横切碎片重组
+    evs = [
+        {"id": "o575", "start": 1.0, "end": 8.0, "rect": [0.929, 0.603, 0.977, 0.654], "text": "作作", "vertical": False, "score": 0.9},
+        {"id": "o576", "start": 1.0, "end": 7.5, "rect": [0.930, 0.635, 0.977, 0.685], "text": "曲詞", "vertical": False, "score": 0.9},
+        {"id": "o577", "start": 1.0, "end": 8.0, "rect": [0.928, 0.685, 0.977, 0.735], "text": "町北", "vertical": False, "score": 0.9},
+        {"id": "o578", "start": 1.0, "end": 8.0, "rect": [0.928, 0.715, 0.978, 0.768], "text": "田原", "vertical": False, "score": 0.9},
+    ]
+    merged_n = merge_2col_vertical_slices(evs, aspect=16 / 9)
+    assert merged_n == 3 and len(evs) == 1 and evs[0]["vertical"] is True
+
+
+def test_stage_b_layout_cards_dup_guard_and_reading_order():
+    """阶段 B：版面卡片聚类（同生同灭合并 / 逐行渐显保留 / 远距不并 / 振假名不并）、dup_of 短人名条保护、说明行序校验。"""
+    from nyasub import lang
+    from nyasub.core.config import FusionCfg
+    from nyasub.fusion.fuse import _group_layout_cards, fuse
+    from nyasub.llm.translate import _fix_info_line_order
+
+    # 1. 版面卡片聚类
+    evs = [
+        # 同生同灭紧邻两行（如 #q433）-> 合并为 1 卡，且按 y 从上到下
+        {"id": "o785", "start": 10.2, "end": 20.0, "rect": [0.015, 0.815, 0.748, 0.932], "text": "北陸以北では自然林がある", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom"},
+        {"id": "o784", "start": 10.0, "end": 20.0, "rect": [0.017, 0.733, 0.319, 0.835], "text": "秋田県男鹿市", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom"},
+        # 逐行渐显（起点差 3.0s，同灭）-> 保持分开，不剧透
+        {"id": "o1", "start": 30.0, "end": 38.0, "rect": [0.20, 0.78, 0.60, 0.85], "text": "酒田甚句", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom"},
+        {"id": "o2", "start": 33.0, "end": 38.0, "rect": [0.20, 0.85, 0.70, 0.92], "text": "北前船の時代の繁栄を歌う", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom"},
+        # 地图远距地标（如 #q295，间距 > 1.5x 字高）-> 保持分开
+        {"id": "o560", "start": 50.0, "end": 55.0, "rect": [0.826, 0.715, 0.884, 0.758], "text": "新潟港", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom"},
+        {"id": "o559", "start": 50.0, "end": 55.0, "rect": [0.840, 0.831, 0.878, 0.860], "text": "新潟県", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom"},
+        # 振假名小字在汉字上方 -> 不并入卡片
+        {"id": "o35", "start": 70.0, "end": 75.0, "rect": [0.40, 0.72, 0.55, 0.75], "text": "はたたがみ", "vertical": False, "lines": 1, "score": 0.95, "zone": "bottom"},
+        {"id": "o36", "start": 70.0, "end": 75.0, "rect": [0.40, 0.75, 0.55, 0.83], "text": "霹靂神", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom"},
+    ]
+    grouped = _group_layout_cards(evs)
+    texts = [e["text"] for e in grouped]
+    assert "秋田県男鹿市\n北陸以北では自然林がある" in texts
+    assert "酒田甚句" in texts and "北前船の時代の繁栄を歌う" in texts
+    assert "新潟港" in texts and "新潟県" in texts
+    assert "霹靂神" in texts and "はたたがみ" in texts
+
+    # 2. dup_of 不吞掉嵌入长旁白中的非底部居中短人名条（如 #q192 o333）
+    subs = [{"id": "c104", "start": 100.0, "end": 106.0, "text": "四十物正子さんが作っているのは昆布締め。"}]
+    ocrs = [{"id": "o333", "start": 100.0, "end": 105.0, "rect": [0.129, 0.718, 0.399, 0.832],
+             "text": "四十物 正子さん", "vertical": False, "lines": 1, "score": 0.98, "zone": "bottom", "kind": "caption"}]
+    fused = fuse(subs, ocrs, [], FusionCfg().model_dump(), lang.get("ja"), duration=600.0)
+    assert any(it["id"] == "o333" for it in fused["items"])
+    assert not ocrs[0].get("dup_of")
+
+    # 3. _fix_info_line_order 纠正倒序的上下两行说明字
+    srcs = [
+        {"id": "o559", "src": "info", "rect": [0.840, 0.831, 0.878, 0.860], "text": "新潟県", "zone": "bottom"},
+        {"id": "o560", "src": "info", "rect": [0.826, 0.715, 0.884, 0.758], "text": "新潟港", "zone": "bottom"},
+    ]
+    assert _fix_info_line_order("新潟県\n新潟港", srcs) == "新潟港\n新潟県"
+
+
 

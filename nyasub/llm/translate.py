@@ -53,8 +53,51 @@ def _timing(srcs):
     return said or srcs
 
 
+def _fix_info_line_order(orig, srcs):
+    """说明类字幕由多块画面字合并而成时，强制校验行序与画面几何阅读顺序一致
+    （横排从上到下，竖排从右到左），防止大模型按 start 时间或主观习惯把上下两行写反。"""
+    if not orig or "｜" in orig or "\n" not in orig:
+        return orig
+    rs = [s for s in srcs if s.get("src") in SCREEN and s.get("rect") and s.get("text")]
+    lines = [ln for ln in orig.split("\n") if ln.strip()]
+    if len(rs) < 2 or len(lines) != len(rs):
+        return orig
+    used, matched = set(), []
+    for ln in lines:
+        nl = norm(ln)
+        best_i, best_s = None, 0
+        for i, s in enumerate(rs):
+            if i in used:
+                continue
+            sc = 100 if nl and nl == norm(s["text"]) else sim(ln, s["text"])
+            if sc > best_s:
+                best_i, best_s = i, sc
+        if best_i is None or best_s < 80:
+            return orig
+        used.add(best_i)
+        matched.append((ln, rs[best_i]))
+    vert = all(s.get("zone") in ("left", "right") for _, s in matched)
+    if vert:
+        # 仅当各列在水平方向真正分列（非同一列重叠）时才按自右向左重排
+        xs = sorted((s["rect"][0] + s["rect"][2]) / 2 for _, s in matched)
+        min_w = min(s["rect"][2] - s["rect"][0] for _, s in matched)
+        if any(xs[k + 1] - xs[k] < 0.4 * max(min_w, 0.01) for k in range(len(xs) - 1)):
+            return orig
+        matched.sort(key=lambda pair: -(pair[1]["rect"][0] + pair[1]["rect"][2]) / 2)
+    else:
+        # 仅当各行在垂直方向真正上下错开（非同一行左右滚动/分片）时才按自上而下重排
+        ys = sorted((s["rect"][1] + s["rect"][3]) / 2 for _, s in matched)
+        min_h = min(s["rect"][3] - s["rect"][1] for _, s in matched)
+        if any(ys[k + 1] - ys[k] < 0.4 * max(min_h, 0.01) for k in range(len(ys) - 1)):
+            return orig
+        matched.sort(key=lambda pair: ((pair[1]["rect"][1] + pair[1]["rect"][3]) / 2, pair[1]["rect"][0]))
+    return "\n".join(ln for ln, _ in matched)
+
+
 def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
     typ = fix_type(typ, srcs)
+    if typ in ("info", "name", "title"):
+        orig = _fix_info_line_order(orig, srcs)
     ts = _timing(srcs)
     cue = {"start": min(s["start"] for s in ts), "end": max(s["end"] for s in ts),
            "type": typ or "dialogue", "sources": [s["id"] for s in srcs],

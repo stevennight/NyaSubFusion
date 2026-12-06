@@ -104,8 +104,19 @@ table.tb { width: 100%; border-collapse: collapse }
 .subs .ly.hl, .subs .near.hl { outline: 2px dashed var(--acc); outline-offset: 2px; border-radius: 2px }
 .subs .bx { position: absolute; border: 1.5px dashed #5fd39a; border-radius: 2px }
 .subs .bx.drop { border-color: #ff6b6b }
+.subs .bx.avoid-on { border-style: solid; border-color: #4cc9f0 }
+.subs .bx.avoid-off { border-color: #888; opacity: .55 }
 .subs .bx i { position: absolute; left: -1px; top: -16px; font: 600 10px/15px var(--ui); font-style: normal; background: #5fd39a; color: #06200f; padding: 0 4px; border-radius: 2px; white-space: nowrap }
 .subs .bx.drop i { background: #ff6b6b; color: #2a0505 }
+.subs .bx.avoid-on i { background: #4cc9f0; color: #041e29 }
+.subs .bx.avoid-off i { background: #666; color: #eee }
+.subs .bx i.act { pointer-events: auto; cursor: pointer }
+.subs .bx i.act:hover { filter: brightness(1.12); box-shadow: 0 0 0 1px #fff8 }
+.bx-menu { position: fixed; pointer-events: auto; z-index: 60 }
+.tl-menu button.on { background: color-mix(in srgb, var(--acc) 22%, transparent); color: var(--acc); font-weight: 600 }
+.style-ov { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--ln) }
+.style-ov summary { cursor: pointer; font-size: 12px; color: var(--tx2); user-select: none; display: flex; align-items: center }
+.style-ov summary:hover { color: var(--tx) }
 
 /* 流程 */
 

@@ -37,11 +37,11 @@ def normalize(edits):
     """统一成 {"cues", "ops", ...}。另外几项（见 rebase.py）：anchors（被修改条目的锚点）、
     base（记锚点时翻译结果的指纹）、orphans（重新翻译后对不上、没有套用的修改）。"""
     edits = edits or {}
-    if "cues" in edits or "ops" in edits:
+    if "cues" in edits or "ops" in edits or "ocr_avoid" in edits:
         out = {"cues": dict(edits.get("cues") or {}), "ops": list(edits.get("ops") or [])}
-        for k in ("anchors", "base", "orphans"):
+        for k in ("anchors", "base", "orphans", "ocr_avoid"):
             if edits.get(k):
-                out[k] = edits[k]
+                out[k] = dict(edits[k]) if k == "ocr_avoid" else edits[k]
         return out
     return {"cues": {k: v for k, v in edits.items() if not k.startswith("_")}, "ops": []}
 
@@ -56,7 +56,7 @@ def _fields(cues, fields):
         if e.get("delete"):
             continue
         c = dict(c, tr={k: dict(v) for k, v in c.get("tr", {}).items()}, orig=dict(c["orig"]))
-        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources") + tuple(SEG_KEYS):
+        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override") + tuple(SEG_KEYS):
             if k in e:
                 c[k] = e[k]
         if "orig" in e:
@@ -126,6 +126,11 @@ def _merge(cues, op):
     head["sources"] = [s for c in group for s in c.get("sources", [])]
     head["flags"] = sorted({f for c in group for f in c.get("flags", [])})
     head["onscreen"] = any(c.get("onscreen") for c in group)
+    # 合并多条带画面框的说明字幕时，同步将 rect 合并为外接并集框，避免只保留第一条的框导致定位偏移
+    rects = [c["rect"] for c in group if isinstance(c.get("rect"), (list, tuple)) and len(c["rect"]) == 4]
+    if len(rects) >= 2:
+        head["rect"] = [round(min(r[0] for r in rects), 4), round(min(r[1] for r in rects), 4),
+                        round(max(r[2] for r in rects), 4), round(max(r[3] for r in rects), 4)]
     head["review"] = "todo"
     rest = {c["id"] for c in group[1:]}
     return [head if c["id"] == group[0]["id"] else c for c in cues if c["id"] not in rest]
@@ -315,7 +320,7 @@ def piece_isolate_ops(cue, seg):
 
 FIELD_LBL = {"orig": "原文", "tr": "译文", "start": "时间", "end": "时间", "parts": "分段时间", "type": "类型",
              "review": "审校状态", "delete": "删除", "rect": "位置", "near": "位置", "show_orig": "原文显示", "vertical": "排布方向",
-             "align": "画面位置", "text_align": "文字对齐", "pos": "位置", "layout": "版式",
+             "align": "画面位置", "text_align": "文字对齐", "pos": "位置", "layout": "版式", "style_override": "单条样式",
              "parts_type": "分段类型", "parts_show": "分段原文显示", "parts_layout": "分段版式", "sources": "关联的来源"}
 OP_LBL = {"split": "拆分", "merge": "合并", "insert": "插入"}
 SRC_LBL = {"o": "画面字", "c": "字幕轨", "a": "语音"}  # 来源 id 的开头
@@ -352,6 +357,11 @@ def describe_change(before, after, undone):
         return {"id": cid, "at": op.get("at") or op.get("start"), "what": what}
     changed = [cid for cid in set(b["cues"]) | set(a["cues"]) if b["cues"].get(cid) != a["cues"].get(cid)]
     if not changed:
+        ov_b, ov_a = b.get("ocr_avoid") or {}, a.get("ocr_avoid") or {}
+        ov_chg = [oid for oid in set(ov_b) | set(ov_a) if ov_b.get(oid) != ov_a.get(oid)]
+        if ov_chg:
+            what = f"画面字避让 {ov_chg[0]}" + (f"等 {len(ov_chg)} 处" if len(ov_chg) > 1 else "")
+            return {"id": None, "at": None, "what": what, "oid": ov_chg[0]}
         return {"id": None, "at": None, "what": "修改"}
     cid = changed[0]
     old, new = b["cues"].get(cid, {}), a["cues"].get(cid, {})
@@ -477,6 +487,21 @@ class Store:
             e = self.load()
             for cid in cids:
                 e["cues"][cid] = {**e["cues"].get(cid, {}), **body}
+            return self.save(e)
+
+    def set_ocr_avoid(self, oid, value):
+        """设置单个画面字的避让覆写：True=强制避让，False=强制忽略，None=恢复自动。"""
+        with self._lock:
+            e = self.load()
+            ov = dict(e.get("ocr_avoid") or {})
+            if value is None:
+                ov.pop(oid, None)
+            else:
+                ov[oid] = bool(value)
+            if ov:
+                e["ocr_avoid"] = ov
+            else:
+                e.pop("ocr_avoid", None)
             return self.save(e)
 
     def add_op(self, op):

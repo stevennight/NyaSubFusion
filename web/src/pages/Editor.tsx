@@ -437,6 +437,14 @@ export function EditorPage() {
 
   const matches = (c: Cue) => FILTER_TEST[filter](c);
   const counts = Object.fromEntries(FILTERS.map(([f]) => [f, cues.filter(FILTER_TEST[f]).length])) as Record<Filter, number>;
+  const setOcrAvoid = useCallback((oid: string, avoid: boolean | null) => {
+    if (!s.pid) return;
+    const msg = avoid === true ? `${oid} 已设成强制避让（Ctrl+Z 撤销）`
+      : avoid === false ? `${oid} 已设成不避让（Ctrl+Z 撤销）`
+      : `${oid} 已恢复自动避让`;
+    edit(() => api.setOcrAvoid(s.pid!, oid, avoid), msg);
+  }, [s.pid, edit]);
+
   const current = new Set(cues.filter((c) => time >= c.start && time < c.end).map((c) => c.id));
   const selected = cues.find((c) => c.id === sel) ?? null;
 
@@ -445,7 +453,7 @@ export function EditorPage() {
       <div className="player">
         <Player ref={player} preview={preview} boxes={showBoxes ? d.ocr : undefined} onTime={onTime} rate={rate} onPlaying={setPlaying}
                 onMoveSub={(cid, pos) => { setSel(cid); edit(() => api.editCue(s.pid!, cid, { pos }), "位置已保存（右栏可以恢复自动）"); }}
-                onPickSub={setSel} />
+                onPickSub={setSel} onOcrAvoid={setOcrAvoid} />
         <div className="pctl">
           <button className="iconbtn" title="上一条（↑ 或 J）" onClick={() => step(-1)}>⏮</button>
           <button className="iconbtn big" title={playing ? "暂停（空格）" : "播放（空格）"} onClick={() => player.current?.toggle()}>{playing ? "❚❚" : "▶"}</button>
@@ -495,6 +503,7 @@ export function EditorPage() {
                     .then(() => got[0] && s.toast(got[0].note ? `已${replace ? "替换" : "并入"} #${id}；${got[0].note}`
                       : replace ? `已替换 #${id} 的原文并重新翻译（Ctrl+Z 撤销）` : `已并入 #${id} 并重新翻译，记得看一下分段`));
                 }}
+                onOcrAvoid={setOcrAvoid}
                 onDropped={(c: Candidate) => {
                   player.current?.seek(c.start);
                   // 只有画面字能恢复（字幕、语音没用上的是融合时去掉的重复内容）
@@ -872,7 +881,7 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
           </div>
           {(() => {
             const isInfo = ["info", "name", "title"].includes(cue.type);
-            const refRect = isInfo ? cue.rect : cue.near;
+            const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
             const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
             const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
             const cur = cue.text_align ?? "auto";
@@ -903,20 +912,23 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
                 <option value="off">不显示</option>
               </select>
               {(() => {
-                // 画面上打出来的台词 / 旁白：默认和普通字幕一样在底部；几个人同时说话时可以让译文跟着各自的那块画面字
+                // 画面上打出来的台词 / 旁白：默认自动跟随对应硬字幕框，也可指定某块画面字或强制放回底部
                 const srcs = cue.sources.map((id) => items[id]).filter((it) => it?.rect && (it.src === "telop" || it.src === "info"));
                 if (!srcs.length && !cue.near) return null;
-                const same = (a?: number[] | null, b?: number[]) => JSON.stringify(a) === JSON.stringify(b);
-                const value = cue.near ? srcs.find((it) => same(cue.near, it.rect))?.id ?? "kept" : "bottom";
+                const same = (a?: number[] | string | null, b?: number[]) => Array.isArray(a) && JSON.stringify(a) === JSON.stringify(b);
+                const value = cue.near === "bottom" ? "bottom"
+                  : Array.isArray(cue.near) ? srcs.find((it) => same(cue.near, it.rect))?.id ?? "kept"
+                  : "auto";
                 return (<>
                   <span className="lbl">跟随</span>
                   <select className="inp" value={value} disabled={!!cue.pos}
-                          title={cue.pos ? "已经在画面上手动放过位置，这一项不起作用（恢复自动后才按这里）" : "显示在画面上哪里：底部（和普通字幕一样），或者贴在这句的画面字旁边（几个人同时说话时分开放）"}
+                          title={cue.pos ? "已经在画面上手动放过位置，这一项不起作用（恢复自动后才按这里）" : "显示在画面上哪里：自动跟随对应的画面字、指定某块画面字，或脱离画面字放到底部"}
                           onChange={(e) => {
                             const v = e.target.value;
-                            if (v !== "kept") patch({ near: v === "bottom" ? null : items[v].rect }, "位置已更改");
+                            if (v !== "kept") patch({ near: v === "auto" ? null : v === "bottom" ? "bottom" : items[v].rect }, "位置已更改");
                           }}>
-                    <option value="bottom">底部（默认）</option>
+                    <option value="auto">自动（跟随画面字）</option>
+                    <option value="bottom">底部（脱离画面字）</option>
                     {srcs.map((it) => <option key={it.id} value={it.id}>跟着 {it.id}：{it.text.replace(/\n/g, " ").slice(0, 16)}</option>)}
                     {value === "kept" && <option value="kept">跟着画面字（来源已变）</option>}
                   </select>
@@ -945,7 +957,7 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
           })()}
           {(() => {
             const isInfo = ["info", "name", "title"].includes(cue.type);
-            const refRect = isInfo ? cue.rect : cue.near;
+            const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
             const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
             const value = cue.vertical === true ? "v" : cue.vertical === false ? "h" : "auto";
             return (<>
@@ -963,6 +975,93 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
             </>);
           })()}
         </div>
+        {(() => {
+          const isInfo = ["info", "name", "title"].includes(cue.type);
+          const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
+          const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
+          const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
+          const ov = cue.style_override ?? {};
+          const activeKeys = Object.entries(ov).filter(([, v]) => v !== null && v !== undefined && v !== "");
+          const hasOv = activeKeys.length > 0;
+          const allStyles = (s.config?.effective?.render?.styles ?? {}) as Record<string, { font?: string }>;
+          const knownFonts = [...new Set(Object.values(allStyles).map((x) => x.font).filter((x): x is string => !!x))];
+          const setOv = (next: Record<string, unknown>, msg = "已微调单条样式") => {
+            const merged = { ...ov, ...next };
+            const clean = Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== null && v !== undefined && v !== ""));
+            patch({ style_override: Object.keys(clean).length ? clean : null }, msg);
+          };
+          const scalePct = Math.round(((ov.size_scale ?? 1) as number) * 100);
+          return (
+            <details className="style-ov">
+              <summary>
+                <span>单条样式与高度微调</span>
+                {hasOv && <span className="chip ok" style={{ marginLeft: 6 }}>已微调 {activeKeys.length} 项</span>}
+              </summary>
+              <div className="meta-grid" style={{ marginTop: 8 }}>
+                <span className="lbl">字号</span>
+                <div className="row" style={{ gap: 6 }}>
+                  <input type="range" min={70} max={140} step={5} value={scalePct} style={{ flex: 1 }}
+                         onChange={(e) => {
+                           const v = Number(e.target.value) / 100;
+                           setOv({ size_scale: v === 1 ? null : v }, `字号已调为 ${e.target.value}%`);
+                         }} />
+                  <span className="dim" style={{ minWidth: 38, textAlign: "right" }}>{scalePct}%</span>
+                </div>
+                {isVert ? (<>
+                  <span className="lbl">列高</span>
+                  <div className="row" style={{ gap: 6 }}>
+                    <input className="inp" type="number" min={3} max={40} placeholder="自动（按原竖条）"
+                           value={ov.max_rows ?? ""}
+                           title="竖排单列最多放几个字（调大可拉高单列，减少强行分列）"
+                           onChange={(e) => {
+                             const v = e.target.value ? Math.max(1, Math.min(40, Number(e.target.value))) : null;
+                             setOv({ max_rows: v }, v ? `单列字数上限已设为 ${v}` : "列高已恢复自动");
+                           }} />
+                  </div>
+                </>) : (<>
+                  <span className="lbl">折行</span>
+                  <label className="row dim" style={{ gap: 6, cursor: "pointer" }} title="勾选后不再按全局行宽自动折行，仅按你手动输入的换行断行">
+                    <input type="checkbox" checked={!!ov.no_wrap}
+                           onChange={(e) => setOv({ no_wrap: e.target.checked ? true : null }, e.target.checked ? "已关闭自动折行" : "已恢复自动折行")} />
+                    不自动折行（保持单行）
+                  </label>
+                </>)}
+                <span className="lbl">颜色</span>
+                <div className="row" style={{ gap: 6 }}>
+                  <input type="color" value={ov.color || "#ffffff"}
+                         onChange={(e) => setOv({ color: e.target.value }, "文字颜色已更改")} />
+                  <span className="dim" style={{ fontSize: 11.5 }}>{ov.color || "跟随版式"}</span>
+                  {ov.color && <button className="btn sm" onClick={() => setOv({ color: null }, "文字颜色已恢复默认")}>清除</button>}
+                </div>
+                <span className="lbl">底框</span>
+                <div className="seg">
+                  {([["auto", "默认"], ["on", "开启"], ["off", "关闭"]] as const).map(([v, lbl]) => {
+                    const cur = ov.box === true ? "on" : ov.box === false ? "off" : "auto";
+                    return <button key={v} className={cur === v ? "on" : ""}
+                                   onClick={() => setOv({ box: v === "auto" ? null : v === "on" }, `底色框：${lbl}`)}>{lbl}</button>;
+                  })}
+                </div>
+                <span className="lbl">描边</span>
+                <div className="row" style={{ gap: 6 }}>
+                  <input className="inp" type="number" min={0} max={8} step={0.5} placeholder="默认"
+                         value={ov.outline ?? ""}
+                         onChange={(e) => setOv({ outline: e.target.value === "" ? null : Number(e.target.value) }, "描边已更改")} />
+                </div>
+                <span className="lbl">字体</span>
+                <select className="inp" value={ov.font ?? ""}
+                        onChange={(e) => setOv({ font: e.target.value || null }, e.target.value ? `字体已设为 ${e.target.value}` : "字体已恢复默认")}>
+                  <option value="">默认（跟随版式）</option>
+                  {knownFonts.map((f) => <option key={f} value={f}>{f}</option>)}
+                </select>
+              </div>
+              {hasOv && (
+                <div className="row" style={{ marginTop: 8, justifyContent: "flex-end" }}>
+                  <button className="btn sm" onClick={() => patch({ style_override: null }, "已恢复版式默认样式")}>恢复版式默认</button>
+                </div>
+              )}
+            </details>
+          );
+        })()}
         {cue.flags.length > 0 && <div className="row wrap" style={{ marginTop: 8 }}>{cue.flags.map((f) => <span key={f} className="chip warn">{FLAG_LBL[f] ?? f}</span>)}</div>}
       </div>
 
