@@ -404,3 +404,30 @@ def test_silence_gate_prevents_teleport_into_non_vocal_noise():
     assert forced_align._is_bad_alignment(bad_spans, 1.0, 2.0, 1.0, 2.0, 0.02, w=w)         # 低置信落入纯静音区
     assert forced_align._is_bad_alignment(bad_spans, 8.0, 8.6, 40.0, 42.0, 0.02, w=w)       # 低置信跨 >20s 大跳
     assert not forced_align._is_bad_alignment(bad_spans, 8.0, 8.6, 8.0, 8.6, 0.02, w=w)     # 在真实人声区附近不误拒
+
+
+def test_repair_unaligned_segments_snaps_to_vocal_island_and_marks_silent_hallucination():
+    """回退成 segment 的段落：
+    1) 落在死静音里但前后已对齐邻居空档有清晰人声岛 → 吸附到人声岛；
+    2) 与已对齐邻居顺序倒挂 → 拉回合法空档内的人声岛；
+    3) 整个空档全死静音（纯静音幻觉） → 标记 no_speech/logprob 供融合层过滤。"""
+    # 30.0s @ 50ms/hop = 600 帧
+    db = [-65.0] * 600
+    # 1.0..2.5s (a1), 6.0..7.2s (唯一人声岛, a2 真身), 11.0..12.5s (a3), 16.0..17.5s (a4 倒挂真身), 19.0..20.5s (a5), 27.0..28.5s (a7)
+    for a, b in [(20, 50), (120, 144), (220, 250), (320, 350), (380, 410), (540, 570)]:
+        for f in range(a, b):
+            db[f] = -22.0
+    w = _FakeWav(db, floor=-65.0)
+    segs = [
+        {"id": "a1", "start": 1.0, "end": 2.5, "text": "前句", "timing": "aligned"},
+        {"id": "a2", "start": 3.5, "end": 5.0, "text": "いただきます。", "timing": "segment"},       # 停在死静音，真身在 6.0..7.2
+        {"id": "a3", "start": 11.0, "end": 12.5, "text": "中句", "timing": "aligned"},
+        {"id": "a4", "start": 8.0, "end": 9.5, "text": "倒挂句测试一下", "timing": "segment"},     # 倒挂到 a3 之前，真身在 16.0..17.5
+        {"id": "a5", "start": 19.0, "end": 20.5, "text": "后句", "timing": "aligned"},
+        {"id": "a6", "start": 22.0, "end": 24.0, "text": "静音幻觉句", "timing": "segment"},        # 空档 20.5..27.0 完全无人声
+        {"id": "a7", "start": 27.0, "end": 28.5, "text": "尾句", "timing": "aligned"},
+    ]
+    out = forced_align._repair_unaligned_segments(segs, w)
+    assert 5.9 <= out[1]["start"] <= 6.1 and 7.1 <= out[1]["end"] <= 7.3
+    assert 15.9 <= out[3]["start"] <= 16.1 and 17.4 <= out[3]["end"] <= 17.6
+    assert out[5].get("no_speech", 0) > 0.6 and out[5].get("logprob", 0) < -1.0

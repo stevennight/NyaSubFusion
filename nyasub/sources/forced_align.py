@@ -494,7 +494,7 @@ def _is_stretched_seg(valid: list[tuple[int, int, float]], frame_dur: float) -> 
         return False
     dur, max_gap, _ = _span_stats(valid, frame_dur)
     n = len(valid)
-    return (max_gap >= 2.0 and dur > max(4.5, n * 0.20)) or dur > max(6.0, n * 0.30)
+    return (max_gap >= 2.0 and dur > max(3.0, n * 0.20)) or dur > max(6.0, n * 0.30)
 
 
 def _is_crushed_seg(valid: list[tuple[int, int, float]], frame_dur: float) -> bool:
@@ -672,6 +672,85 @@ def _get_text(item: dict) -> str:
     return ((item.get("orig") or {}).get("text")) or ""
 
 
+def _find_vocal_islands(w, lo: float, hi: float, thr: float, min_dur: float = 0.15, merge_gap: float = 0.35) -> list[tuple[float, float]]:
+    """在人声轨 [lo, hi] 区间内找出高于 thr 分贝的连续人声岛（合并 <= merge_gap 的短停顿）。"""
+    from .asr_api import HOP
+
+    i0, j0 = w._range(lo, hi)
+    if j0 <= i0:
+        return []
+    active = w.db[i0:j0] > thr
+    runs: list[tuple[int, int]] = []
+    rs = None
+    for k, flag in enumerate(active):
+        if flag and rs is None:
+            rs = k
+        elif not flag and rs is not None:
+            runs.append((rs, k))
+            rs = None
+    if rs is not None:
+        runs.append((rs, len(active)))
+    merged: list[tuple[float, float]] = []
+    for a, b in runs:
+        t0, t1 = (i0 + a) * HOP, (i0 + b) * HOP
+        if merged and t0 - merged[-1][1] <= merge_gap:
+            merged[-1] = (merged[-1][0], t1)
+        else:
+            merged.append((t0, t1))
+    return [(round(a, 3), round(b, 3)) for a, b in merged if b - a >= min_dur]
+
+
+def _repair_unaligned_segments(segs: list[dict], w, offset: float = 0.0) -> list[dict]:
+    """修复被低置信拒收、回退成大模型粗估时间（timing != 'aligned'）的段落：
+    1) 若与前后已对齐邻居顺序倒挂，或当前区间落在纯无人声静音区，则在前后已对齐邻居的合法空档内查找人声岛并吸附；
+    2) 多岛时对长句优先挑时长足够的岛（避免吸到 0.2s 呼吸杂音）；
+    3) 若整个合法空档内完全无人声且当前处于死静音，标记为 no_speech 供融合层过滤静音幻觉。"""
+    if not segs or w is None or len(w.db) < 4:
+        return segs
+    sil_thr = _silence_threshold(w)
+    voice_thr = max(-42.0, float(w.floor) + 14.0)
+    out = [dict(s) for s in segs]
+    n = len(out)
+    for i, s in enumerate(out):
+        if s.get("timing") == "aligned":
+            continue
+        prev_end = next((out[k]["end"] - offset for k in range(i - 1, -1, -1) if out[k].get("timing") == "aligned"), 0.0)
+        next_start = next((out[k]["start"] - offset for k in range(i + 1, n) if out[k].get("timing") == "aligned"), w.duration)
+        if next_start <= prev_end + 0.15:
+            continue
+        a_rel, b_rel = s["start"] - offset, s["end"] - offset
+        out_of_order = (a_rel < prev_end - 0.2) or (b_rel > next_start + 0.2)
+        i0, j0 = w._range(a_rel, b_rel)
+        p90 = float(np.percentile(w.db[i0:j0], 90)) if j0 > i0 else -99.0
+        in_silence = p90 < sil_thr
+        if not (out_of_order or in_silence):
+            continue
+        lo = prev_end if out_of_order else max(prev_end, a_rel - 12.0)
+        hi = next_start if out_of_order else min(next_start, b_rel + 12.0)
+        islands = _find_vocal_islands(w, lo, hi, voice_thr)
+        if islands:
+            txt_len = len(_get_text(s).strip())
+            cands = [iv for iv in islands if iv[1] - iv[0] >= 0.45] if txt_len >= 6 else []
+            pool = cands or islands
+            target_mid = (lo + hi) / 2.0 if out_of_order else (a_rel + b_rel) / 2.0
+            best_a, best_b = min(pool, key=lambda iv: abs((iv[0] + iv[1]) / 2.0 - target_mid))
+            s["start"] = round(best_a + offset, 3)
+            s["end"] = round(best_b + offset, 3)
+        elif out_of_order:
+            dur = min(max(0.3, b_rel - a_rel), next_start - prev_end)
+            mid = (prev_end + next_start) / 2.0
+            na = max(prev_end, mid - dur / 2.0)
+            s["start"] = round(na + offset, 3)
+            s["end"] = round(min(next_start, na + dur) + offset, 3)
+            if in_silence:
+                s["no_speech"] = 1.0
+                s["logprob"] = -5.0
+        elif in_silence:
+            s["no_speech"] = 1.0
+            s["logprob"] = -5.0
+    return out
+
+
 def align_segments(
     segs: list[dict],
     wav_path: str | Path,
@@ -795,6 +874,7 @@ def align_segments(
 
     for s in out:
         s.pop("_chunk", None)
+    out = _repair_unaligned_segments(out, w, offset=offset)
     out = refine_with_vocal_envelope(out, w, offset=offset)
     log(f"强制对齐完成：{aligned_n}/{len(out)} 段已卡准物理声学时间")
     return out
