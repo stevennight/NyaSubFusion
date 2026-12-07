@@ -525,7 +525,6 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46):
     B. 障碍物下方空槽（微沉贴底 mv in [12..base]，充分利用画面字下方空位而不是盲目翻越）
     C. 底部同高度左右微挪（|dx| <= 0.24*px）
     D. 障碍物之间或离底边最近的上方空槽（可搭配轻微左右微挪）
-    E. 顶边安全停靠（仅当实质重叠 >=0.8s 且下方/中下所有槽位均被推至画面中部以上时启用）
     返回 (an, x_or_None, y_or_None, mv, bx0, by0)。"""
     cx0 = px / 2
     bx0_def = cx0 - w / 2
@@ -594,12 +593,6 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46):
                 dx = abs(cx_cand - cx0)
                 if dx <= px * 0.22:
                     try_slot(cx_cand - w / 2, by0_try, cost=55 + lift * 1.0 + dx * 0.35 + mid_pen, explicit_x=True)
-
-    # E. 顶边安全停靠兜底（仅实质重叠 >=0.8s 时考虑）
-    heavy_conc = [b for b in non_tall if min(it["end"], b["end"]) - max(it["start"], b["start"]) >= 0.8]
-    by0_top = 24
-    if heavy_conc and not _hits_boxes(boxes, it, bx0_def, by0_top, w, h, pad_x=16, pad_y=0):
-        cands.append((340, 8, int(round(cx0)), int(round(by0_top)), int(round(py - (by0_top + h))), bx0_def, by0_top))
 
     if cands:
         cands.sort(key=lambda c: c[0])
