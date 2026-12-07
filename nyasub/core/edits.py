@@ -467,6 +467,8 @@ class Store:
                     cur["tr"] = {**cur.get("tr", {}), **v}
                 else:
                     cur[k] = v
+            if any(k in body for k in ("start", "end", "parts")):
+                cur.pop("_bulk_shifted", None)  # 用户手动改过时间：后续批量平移跳过此条
             e["cues"][cid] = cur
             return self.save(e)
 

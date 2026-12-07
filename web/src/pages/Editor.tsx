@@ -160,6 +160,10 @@ export function EditorPage() {
   const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
   const [showBoxes, setShowBoxes] = useState(false);
+  const [shiftOpen, setShiftOpen] = useState(false);
+  const [shiftDelta, setShiftDelta] = useState("-0.18");
+  const [shiftScope, setShiftScope] = useState<"subs_unmodified" | "selected">("subs_unmodified");
+  const [shifting, setShifting] = useState(false);
   const [pps, setPps] = useState(26);
   const onTime = useCallback((t: number) => setTime(t), []);
 
@@ -567,6 +571,8 @@ export function EditorPage() {
           <span className="dim">缩放</span>
           <input type="range" min={4} max={80} value={pps} onChange={(e) => setPps(Number(e.target.value))} style={{ maxWidth: 120 }} />
           <button className="btn sm" title="在播放头处插入一条 2 秒的空字幕" onClick={insertAt}>＋ 插入</button>
+          <button className="btn sm" title="批量前移或后移广播/内封字幕时间（自动跳过已手动调过时间的条目，Ctrl+Z 可一步撤销）"
+                  onClick={() => { setShiftScope(multiSel.length > 1 ? "selected" : "subs_unmodified"); setShiftOpen(true); }}>⏱ 平移时间</button>
           <button className="btn sm" disabled={unifying} onClick={runUnify}
                   title="找出原文相同 / 相近、译法不一样的字幕（同一个标题、前后呼应的同一句话），请大模型看前后文逐组判断：是同一回事的统一译法、标成待审校；场景不同的不动。手动改过译文的不动，Ctrl+Z 可整批撤销">
             {unifying ? "统一中…" : "⇄ 统一译法"}</button>
@@ -685,7 +691,83 @@ export function EditorPage() {
         </div>
       </div>
       <aside className="inspector">
-        {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout])} cue={selected} index={cues.indexOf(selected)} onStep={step}
+        {shiftOpen && (() => {
+        const ecues = d.edits?.cues ?? {};
+        const manualTime = new Set(
+          Object.entries(ecues)
+            .filter(([, f]) => f && ("start" in f || "end" in f || "parts" in f) && !f._bulk_shifted)
+            .map(([id]) => id),
+        );
+        const subCues = cues.filter((c) => c.sources.some((x) => x.startsWith("c")) && !c.sources.some((x) => x.startsWith("o")));
+        const eligibleSubs = subCues.filter((c) => !manualTime.has(c.id));
+        const skippedSubs = subCues.length - eligibleSubs.length;
+        const deltaNum = Number(shiftDelta);
+        const validDelta = Number.isFinite(deltaNum) && Math.abs(deltaNum) >= 0.001 && Math.abs(deltaNum) <= 30;
+        const targetCount = shiftScope === "selected" ? multiSel.length : eligibleSubs.length;
+        const runShift = async () => {
+          if (!s.pid || !validDelta || !targetCount || shifting) return;
+          setShifting(true);
+          try {
+            const r = await api.shiftCues(s.pid, {
+              delta: deltaNum,
+              scope: shiftScope,
+              ids: shiftScope === "selected" ? multiSel : undefined,
+            });
+            await s.applyEdit(r);
+            setShiftOpen(false);
+            s.toast(`已平移 ${r.shifted} 条字幕（${deltaNum > 0 ? "+" : ""}${deltaNum}s）${r.skipped ? `，跳过 ${r.skipped} 条已手调` : ""}（Ctrl+Z 撤销）`);
+          } catch (e) {
+            s.setError((e as Error).message);
+          } finally {
+            setShifting(false);
+          }
+        };
+        return (
+          <Modal onClose={() => { if (!shifting) setShiftOpen(false); }} width={520}>
+            <div className="col" style={{ gap: 10 }}>
+              <h3 style={{ margin: 0 }}>批量平移字幕时间</h3>
+              <div className="dim" style={{ fontSize: 12.5 }}>
+                负数 = 提前显示（如 <code>-0.18</code> 前移 180ms），正数 = 延后显示。整批算作 1 步，可随时 Ctrl+Z 撤销。
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                <span className="lbl" style={{ minWidth: 64 }}>偏移（秒）</span>
+                <input className="inp" type="number" step={0.05} min={-30} max={30} value={shiftDelta}
+                       style={{ width: 110 }} onChange={(e) => setShiftDelta(e.target.value)} />
+                <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                  {["-0.25", "-0.2", "-0.15", "-0.1", "+0.1", "+0.2"].map((p) => (
+                    <button key={p} className="btn sm" onClick={() => setShiftDelta(p.replace("+", ""))}>{p}s</button>
+                  ))}
+                </div>
+              </div>
+              <div className="col" style={{ gap: 6, marginTop: 4 }}>
+                <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                  <input type="radio" name="shiftScope" checked={shiftScope === "subs_unmodified"}
+                         onChange={() => setShiftScope("subs_unmodified")} />
+                  <span>仅广播 / 内封字幕轨（跳过已手动调过时间的）</span>
+                  <span className="dim" style={{ fontSize: 12 }}>
+                    将平移 {eligibleSubs.length} 条{skippedSubs > 0 ? `，跳过 ${skippedSubs} 条已手调` : ""}
+                  </span>
+                </label>
+                <label className="row" style={{ gap: 6, cursor: multiSel.length > 0 ? "pointer" : "not-allowed", opacity: multiSel.length > 0 ? 1 : 0.5 }}>
+                  <input type="radio" name="shiftScope" checked={shiftScope === "selected"} disabled={multiSel.length === 0}
+                         onChange={() => setShiftScope("selected")} />
+                  <span>当前多选的字幕（{multiSel.length} 条）</span>
+                </label>
+              </div>
+              <div className="dim" style={{ fontSize: 11.5 }}>
+                注：选择「广播/内封字幕轨」时，不会改动画面字与纯语音条目；支持连续多次微调，手动拖过时间的条目始终不会被覆盖。
+              </div>
+              <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+                <button className="btn" disabled={shifting} onClick={() => setShiftOpen(false)}>取消</button>
+                <button className="btn pri" disabled={shifting || !validDelta || targetCount === 0} onClick={runShift}>
+                  {shifting ? "平移中…" : `应用平移（${targetCount} 条）`}
+                </button>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
+      {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout])} cue={selected} index={cues.indexOf(selected)} onStep={step}
                                time={time} prev={cues[cues.indexOf(selected) - 1]} next={cues[cues.indexOf(selected) + 1]} target={target} onHint={setHint}
                                onSplit={() => edit(() => api.splitCue(s.pid!, selected.id, time), "已拆成两条")}
                                onPieces={(body) => edit(() => api.cuePieces(s.pid!, selected.id, body),

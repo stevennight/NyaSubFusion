@@ -1646,6 +1646,69 @@ def create_app(token: str | None = None) -> FastAPI:
         EditStore(proj).set_many(ids, allowed)
         return _edit_result(pid)
 
+    @app.post("/api/projects/{pid}/cues/shift")
+    def shift_cues(pid: str, body: dict = Body(...)):
+        """批量平移字幕时间（秒，负数前移 / 正数后移），算一步撤销。
+        scope:
+          - "subs_unmodified"（默认）：仅平移来自内封/广播字幕轨（sources 含 c* 且不含画面字 o*）
+            且未被用户手动调整过时间的条目（支持连续多次微调，已手调时间的条目始终跳过）；
+          - "selected"：平移指定 ids 的条目。"""
+        try:
+            delta = float(body.get("delta"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "delta 必须是数字（秒）")
+        if abs(delta) < 0.001 or abs(delta) > 30.0:
+            raise HTTPException(400, "平移范围需在 ±0.001 ~ ±30 秒之间")
+        scope = body.get("scope") or "subs_unmodified"
+        sel_ids = set(body.get("ids") or [])
+        _, proj = project_paths(pid)
+        with _edit_lock(pid):
+            _, cues = _current_cues(pid)
+            store = EditStore(proj)
+            edits = store.load()
+            ecues = edits.get("cues") or {}
+            # 已手动改过时间的条目（排除了仅由批量平移写入 _bulk_shifted 的条目）
+            manual_time = {
+                cid for cid, f in ecues.items()
+                if isinstance(f, dict) and any(k in f for k in ("start", "end", "parts")) and not f.get("_bulk_shifted")
+            }
+            bodies = {}
+            skipped = 0
+            for c in cues:
+                cid = c["id"]
+                if scope == "selected":
+                    if cid not in sel_ids:
+                        continue
+                elif scope == "subs_unmodified":
+                    srcs = c.get("sources") or []
+                    is_sub = any(str(s).startswith("c") for s in srcs) and not any(str(s).startswith("o") for s in srcs)
+                    if not is_sub:
+                        continue
+                    if cid in manual_time:
+                        skipped += 1
+                        continue
+                else:
+                    raise HTTPException(400, f"不支持的 scope: {scope}")
+                ns = round(max(0.0, float(c["start"]) + delta), 3)
+                ne = round(max(ns + 0.1, float(c["end"]) + delta), 3)
+                upd = {"start": ns, "end": ne}
+                if c.get("parts"):
+                    nparts = []
+                    for a, b in c["parts"]:
+                        na = round(max(0.0, float(a) + delta), 3)
+                        nb = round(max(na + 0.05, float(b) + delta), 3)
+                        nparts.append([na, nb])
+                    upd["parts"] = nparts
+                if scope == "subs_unmodified":
+                    upd["_bulk_shifted"] = True
+                bodies[cid] = upd
+            if not bodies:
+                raise HTTPException(400, "没有符合条件的字幕可平移")
+            store.set_each(bodies)
+            res = _edit_result(pid)
+            res["patch"]["sources_changed"] = True  # 同步刷新前端 d.edits 统计
+            return {**res, "shifted": len(bodies), "skipped": skipped}
+
     @app.post("/api/projects/{pid}/unify")
     def unify_translations(pid: str):
         """统一译法（已经翻好的项目也能用）：找出原文相同 / 相近、译法不一样的字幕，大模型逐组判断要不要统一。

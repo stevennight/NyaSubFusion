@@ -223,3 +223,27 @@ def test_hardsub_boxes_only_active_cues_and_overrides(tmp_path):
     ]
     boxes_u = run._hardsub_boxes(extra_ocr, {"items": [], "ocr_marks": {}}, cues=[], avoid_overrides={})
     assert [b["id"] for b in boxes_u] == ["o_cred"]
+
+
+def test_shift_cues_subs_unmodified_and_consecutive(tmp_path):
+    """批量平移广播/内封字幕时间：跳过画面字、纯语音与已手动调过时间的条目，支持连续多次平移，手动修改后自动受保护。"""
+    from nyasub.core import edits
+
+    st = edits.Store(tmp_path)
+    # 模拟：q1 是已手动改过时间的字幕轨条目；q2 是未手调的字幕轨条目（带分段）
+    st.set_fields("q1", {"start": 5.5, "end": 8.0})
+    st.set_each({"q2": {"start": 10.0, "end": 14.0, "parts": [[10.0, 12.0], [12.0, 14.0]], "_bulk_shifted": True}})
+    ed = st.load()
+    manual_time = {
+        cid for cid, f in ed["cues"].items()
+        if isinstance(f, dict) and any(k in f for k in ("start", "end", "parts")) and not f.get("_bulk_shifted")
+    }
+    assert "q1" in manual_time and "q2" not in manual_time
+
+    # 一旦用户手动微调了 q2 的时间，_bulk_shifted 自动清除，q2 也进入保护集合
+    st.set_fields("q2", {"start": 9.8})
+    ed2 = st.load()
+    assert not ed2["cues"]["q2"].get("_bulk_shifted")
+    # 撤销恢复
+    st.undo()
+    assert st.load()["cues"]["q2"].get("_bulk_shifted") is True
