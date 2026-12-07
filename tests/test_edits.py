@@ -212,3 +212,14 @@ def test_hardsub_boxes_only_active_cues_and_overrides(tmp_path):
     # 3. 融合调试阶段（cues=None）：仍回退到 fused["items"] + dup_of
     boxes_dbg = run._hardsub_boxes(ocr_events, fused, cues=None, avoid_overrides={})
     assert [b["id"] for b in boxes_dbg] == ["o1", "o2", "o3"]
+
+    # 4. 通用规则：未出字幕但 VLM 确认为底部字幕带后期叠加字（caption, y1>=0.82, h<=0.28）自动避让；
+    #    实物字（scene）、未复核（None）与非底部未译字不自动避让
+    extra_ocr = [
+        {"id": "o_cred", "start": 50.0, "end": 58.0, "rect": [0.45, 0.83, 0.95, 0.96], "vertical": False, "kind": "caption"},
+        {"id": "o_mid", "start": 50.0, "end": 58.0, "rect": [0.30, 0.55, 0.60, 0.65], "vertical": False, "kind": "caption"},
+        {"id": "o_scene", "start": 50.0, "end": 58.0, "rect": [0.30, 0.84, 0.60, 0.92], "vertical": False, "kind": "scene"},
+        {"id": "o_none", "start": 50.0, "end": 58.0, "rect": [0.30, 0.84, 0.60, 0.92], "vertical": False, "kind": None},
+    ]
+    boxes_u = run._hardsub_boxes(extra_ocr, {"items": [], "ocr_marks": {}}, cues=[], avoid_overrides={})
+    assert [b["id"] for b in boxes_u] == ["o_cred"]

@@ -1516,7 +1516,7 @@ def create_app(token: str | None = None) -> FastAPI:
         used = {s for c in cues for s in c.get("sources", [])}  # 手动恢复了的不再标成丢弃
         edits = EditStore(run.proj).load()
         avoid_ov = edits.get("ocr_avoid") or {}
-        avoiding = {b["id"] for b in boxes if b.get("id") and not b.get("vertical")}
+        avoiding = {b["id"] for b in boxes if b.get("id")}
         # 振假名（并到了下面那条画面字上）：融合结果是旧的、还没标上的也标成丢弃
         ocr = [dict(e,
                     **({} if e["id"] in used else {**marks.get(e["id"], {}), **({"dropped": "ruby"} if e.get("ruby_of") else {})}),

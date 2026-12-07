@@ -328,17 +328,19 @@ def _dock_pos(an, w, h, px, py, margin_h=46, margin_v=46):
     return x, y, bx0, by0
 
 
-def _box(start, end, x0, x1, top, bottom):
-    return {"start": start, "end": end, "x0": x0, "x1": x1, "top": top, "bottom": bottom}
+def _box(start, end, x0, x1, top, bottom, tall=False):
+    return {"start": start, "end": end, "x0": x0, "x1": x1, "top": top, "bottom": bottom, "tall": tall}
 
 
 def avoid_margin(item, boxes, base, x0, x1, height, py):
-    """只在真的会撞上时才把台词往上推：时间重叠、左右重叠、上下也重叠。"""
+    """只在真的会撞上时才把台词往上推：时间重叠、左右重叠、上下也重叠（跳过高瘦竖排框，防顶上天）。"""
     m = base
     for _ in range(3):  # 推上去之后可能又碰到上面的框
         top, bottom = py - m - height, py - m
         moved = False
         for b in boxes:
+            if b.get("tall"):
+                continue
             if min(item["end"], b["end"]) - max(item["start"], b["start"]) <= 0.2:
                 continue
             if b["x1"] < x0 - 20 or b["x0"] > x1 + 20:
@@ -569,8 +571,9 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46):
                 if dx <= px * 0.24:
                     try_slot(cx_cand - w / 2, by0_try, cost=25 + dx * 0.35 + (base - mv_try) * 0.6, explicit_x=True)
 
-    # D. 障碍物之间 / 离底边最近的上方空槽
-    cand_tops = sorted({b["top"] - 10 - h for b in conc} | {b["bottom"] + 10 for b in conc}, reverse=True)
+    # D. 障碍物之间 / 离底边最近的上方空槽（跳过高瘦/竖排障碍物，不为了侧边竖条把台词踢上天）
+    non_tall = [b for b in conc if not b.get("tall")]
+    cand_tops = sorted({b["top"] - 10 - h for b in non_tall} | {b["bottom"] + 10 for b in non_tall}, reverse=True)
     for by0_try in cand_tops:
         if by0_try < 12 or by0_try + h > py - 12:
             continue
@@ -589,7 +592,7 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46):
                     try_slot(cx_cand - w / 2, by0_try, cost=55 + lift * 1.0 + dx * 0.35 + mid_pen, explicit_x=True)
 
     # E. 顶边安全停靠兜底（仅实质重叠 >=0.8s 时考虑）
-    heavy_conc = [b for b in conc if min(it["end"], b["end"]) - max(it["start"], b["start"]) >= 0.8]
+    heavy_conc = [b for b in non_tall if min(it["end"], b["end"]) - max(it["start"], b["start"]) >= 0.8]
     by0_top = 24
     if heavy_conc and not _hits_boxes(boxes, it, bx0_def, by0_top, w, h, pad_x=16, pad_y=0):
         cands.append((340, 8, int(round(cx0)), int(round(by0_top)), int(round(py - (by0_top + h))), bx0_def, by0_top))
@@ -598,9 +601,8 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46):
         cands.sort(key=lambda c: c[0])
         _, an, x, y, mv, bx0, by0 = cands[0]
         return an, x, y, mv, bx0, by0
-    mv = avoid_margin(it, boxes, base, bx0_def, bx0_def + w, h, py)
-    by0 = max(12, py - mv - h)
-    return 2, None, None, int(round(py - (by0 + h))), bx0_def, by0
+    # 满屏无任何空槽时（例如从底滚到顶的全屏演职员表）：回退至默认底边，避免乱跳或撞顶边
+    return 2, None, None, base, bx0_def, by0_def
 
 
 _STYLE_OV_KEYS = ("size_scale", "color", "outline", "shadow", "box", "box_color", "box_opacity", "font")
@@ -669,8 +671,9 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
     if profile.avoid_hardsub:
         for b in hardsub_boxes:
             r = b["rect"]
-            if not b.get("vertical"):
-                boxes.append(_box(b["start"], b["end"], r[0] * px, r[2] * px, r[1] * py, r[3] * py))
+            # 竖排或高瘦框（高 > 35% 且宽 < 35%）同样纳入避让，但标记 tall=True（优先横挪，不盲目顶上天）
+            is_tall = bool(b.get("vertical")) or ((r[3] - r[1]) > 0.35 and (r[2] - r[0]) < 0.35)
+            boxes.append(_box(b["start"], b["end"], r[0] * px, r[2] * px, r[1] * py, r[3] * py, tall=is_tall))
 
     # 预扫底部纯声道台词的时间段与高度，供说明字避开底部常用带
     bottom_spans = []

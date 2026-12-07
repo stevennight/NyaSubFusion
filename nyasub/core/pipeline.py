@@ -941,16 +941,22 @@ class Run:
         out = []
         for e in ocr_events:
             oid = e["id"]
+            r = cap(e).get("rect") or rects.get(oid, e["rect"])
             if oid in avoid_overrides:
                 if not avoid_overrides[oid]:
                     continue
                 vert = False  # 手动强制避让时，即使是竖排框也纳入避让
             elif oid in keep or marks.get(oid, {}).get("dup_of"):
                 vert = e.get("vertical")
+            elif (e.get("kind") == "caption" and not e.get("vertical")
+                  and not e.get("dropped") and not marks.get(oid, {}).get("dropped") and not e.get("ruby_of")
+                  and r[3] >= 0.82 and (r[3] - r[1]) <= 0.28):
+                # 通用规则：VLM 确认为后期叠加字（caption）且位于底部字幕带（如片尾演职员表、新闻滚动条、底部预告），
+                # 即使未生成翻译字幕也自动避让；海报/招牌/杂讯（scene / None）及非底部未译字绝不纳入。
+                vert = False
             else:
                 continue
-            out.append({"id": oid, "start": e["start"], "end": e["end"],
-                        "rect": cap(e).get("rect") or rects.get(oid, e["rect"]), "vertical": vert})
+            out.append({"id": oid, "start": e["start"], "end": e["end"], "rect": r, "vertical": vert})
         return out
 
     # ---------- 翻译 ----------

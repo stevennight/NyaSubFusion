@@ -317,3 +317,35 @@ def test_stage_c_per_cue_style_override_and_height(tmp_path):
     text = out_ass.read_text(encoding="utf-8")
     assert any(f"Style: {d}," in text for d in derived)
     assert "&H0066EEFF" in text  # #FFEE66 -> &H0066EEFF
+
+
+def test_universal_tall_obstacle_and_fullscreen_credits_fallback():
+    """通用几何规则：
+    1. 侧边竖排/高瘦框擦到底部宽台词时，优先横向微挪，绝不把台词踢上天；
+    2. 全屏通高演职员表占满所有纵向空间无处安放时，优雅回退默认底边（mv=46），不乱跳顶边。"""
+    cfg = config.Config()
+    prof = cfg.render.profiles[0]
+    cues = [
+        # 较宽的底部台词擦到左侧竖排框（x=0.18..0.24, y=0.10..0.95）
+        {"id": "q1", "start": 1.0, "end": 5.0, "type": "narration", "onscreen": False, "sources": ["c1"],
+         "orig": {"lang": "ja", "text": "日本海の荒波が育んだ豊かな恵みと人々の暮らし"},
+         "tr": {"zh-Hans": {"text": "日本海惊涛骇浪孕育出的丰饶馈赠与人们的生活"}}},
+        # 全屏被从底滚到顶的多段障碍物占满，无任何无碰撞空槽
+        {"id": "q2", "start": 10.0, "end": 15.0, "type": "narration", "onscreen": False, "sources": ["c2"],
+         "orig": {"lang": "ja", "text": "また来年もお会いしましょう"},
+         "tr": {"zh-Hans": {"text": "愿来年我们还能再次相会"}}},
+    ]
+    boxes = [
+        {"id": "o_vert", "start": 1.0, "end": 5.0, "rect": [0.30, 0.10, 0.36, 0.95], "vertical": True},
+        # 模拟全屏滚屏演职员表塞满中路 0.0..1.0
+        {"id": "o_c1", "start": 10.0, "end": 15.0, "rect": [0.10, 0.00, 0.90, 0.35], "vertical": False},
+        {"id": "o_c2", "start": 10.0, "end": 15.0, "rect": [0.10, 0.34, 0.90, 0.68], "vertical": False},
+        {"id": "o_c3", "start": 10.0, "end": 15.0, "rect": [0.10, 0.67, 0.90, 1.00], "vertical": False},
+    ]
+    items = layout.build(cues, prof, cfg, "ja")
+    px, py, _, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, boxes)
+    p = {x["item"]["cue"]: x for x in placed}
+    # 1. q1 保持底部高度，横向微挪到竖条右侧，不飞上天
+    assert p["q1"]["margin_v"] <= 46 and (p["q1"].get("x") or 0) > px / 2
+    # 2. q2 满屏无空槽时优雅回退默认底边（mv=46），不撞顶边
+    assert p["q2"]["margin_v"] == 46 and p["q2"].get("an", 2) == 2
