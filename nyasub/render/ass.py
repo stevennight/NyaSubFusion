@@ -495,12 +495,21 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
                     break
                 cur_y = min(b["top"] for b in hs) - gap
     else:
-        space_below = py - 12 - (ry1 + gap)
-        below_pen = 5 if (space_below >= h and (not has_bottom_cue or ry1 + gap + h < bottom_band_top - 8)) else 35
-        above_pen = 10 if rcy >= py * 0.5 else 30
-        side_pen = 12 if (has_bottom_cue and ry0 > py * 0.55) else 25
-        add_cand(below_pen, an_bot, cx_pref, ry1 + gap)
+        # 视觉一致性优先：上半屏说明字统一默认放下方，下半屏统一默认放上方；
+        # 仅当（1）默认侧撞到其他框或越界，或（2）下半屏窄框本身侵入同时间底部台词区、放上方会叠成三层高塔时，才优先放侧边
+        if rcy < py * 0.5:
+            below_pen, above_pen, side_pen = 5, 30, 25
+        else:
+            three_tier = (
+                has_bottom_cue
+                and (x1 - x0) < 0.35
+                and rx1 > px * 0.25 and rx0 < px * 0.75
+                and ry1 > bottom_band_top - 12
+                and (ry0 - gap - h) < py - 240
+            )
+            above_pen, below_pen, side_pen = 5, 25, (4 if three_tier else 20)
         add_cand(above_pen, an_top, cx_pref, ry0 - gap)
+        add_cand(below_pen, an_bot, cx_pref, ry1 + gap)
         add_cand(side_pen, 4, rx1 + 12, rcy)
         add_cand(side_pen, 6, rx0 - 12, rcy)
         add_cand(150, 8, px / 2, 24)
