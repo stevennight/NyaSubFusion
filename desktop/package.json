@@ -1,7 +1,7 @@
 {
   "name": "nyasub-desktop",
   "private": true,
-  "version": "0.9.12",
+  "version": "0.9.13",
   "scripts": {
     "tauri": "tauri"
   },
