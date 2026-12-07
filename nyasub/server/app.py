@@ -1569,26 +1569,39 @@ def create_app(token: str | None = None) -> FastAPI:
                 "styles": {k: {**v.model_dump(), "em_scale": fonts.metrics(v.font).em_scale} for k, v in used.items()},
                 "items": out}
 
+    _edit_locks_guard = threading.Lock()
+    _edit_locks: dict[str, threading.RLock] = {}
+
+    def _edit_lock(pid: str) -> threading.RLock:
+        """按项目串行化审校写操作与 reannotate，避免快速连续点击/拖动滑块时多线程并发写同一 annotate.json 触发 Windows PermissionError。"""
+        with _edit_locks_guard:
+            lk = _edit_locks.get(pid)
+            if lk is None:
+                lk = _edit_locks[pid] = threading.RLock()
+            return lk
+
     def _reannotate(pid):
-        run = make_run(pid)
-        try:
-            run.reannotate()  # 里面先读了各步结果，注音结果也换成了新的：不用再读一遍
-        except RuntimeError as e:
-            raise HTTPException(400, str(e))
-        return run
+        with _edit_lock(pid):
+            run = make_run(pid)
+            try:
+                run.reannotate()  # 里面先读了各步结果，注音结果也换成了新的：不用再读一遍
+            except RuntimeError as e:
+                raise HTTPException(400, str(e))
+            return run
 
     def _edit_result(pid, cid=None):
-        run = make_run(pid)
-        run.load_state()
-        before = run.results.get("annotate") or {}
-        try:
-            run.reannotate(loaded=True)
-        except RuntimeError as e:
-            raise HTTPException(400, str(e))
-        cues, tokens, _, boxes = run.render_context()
-        cue = next((c for c in cues if c["id"] == cid), None) if cid else None
-        return {"cue": cue, "tokens": tokens.get(cid) if cid else None, "history": EditStore(run.proj).depth(),
-                "patch": _cue_patch(before, cues, tokens, boxes, run.proj)}
+        with _edit_lock(pid):
+            run = make_run(pid)
+            run.load_state()
+            before = run.results.get("annotate") or {}
+            try:
+                run.reannotate(loaded=True)
+            except RuntimeError as e:
+                raise HTTPException(400, str(e))
+            cues, tokens, _, boxes = run.render_context()
+            cue = next((c for c in cues if c["id"] == cid), None) if cid else None
+            return {"cue": cue, "tokens": tokens.get(cid) if cid else None, "history": EditStore(run.proj).depth(),
+                    "patch": _cue_patch(before, cues, tokens, boxes, run.proj)}
 
     def _cue_patch(before, cues, tokens, boxes, proj):
         """改完以后界面要更新的部分：只给变了的字幕和注音，加上顺序（整集的数据几 MB，每改一处都整个重读会卡）。

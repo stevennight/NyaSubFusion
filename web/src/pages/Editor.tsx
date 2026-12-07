@@ -760,6 +760,8 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
   const [heard, setHeard] = useState<{ orig: string; tr: string; reason: string; lang: string } | "loading" | null>(null);
   const [instr, setInstr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [scaleDraft, setScaleDraft] = useState<number | null>(null);
+  useEffect(() => { setScaleDraft(null); }, [cue.id, cue.style_override?.size_scale]);
   const [pop, setPop] = useState<{ wi: number; si: number; x: number; y: number; value: string } | null>(null);
   const ocrSrc: FusedItem["src"] = ["info", "name", "title"].includes(cue.type) ? "info" : "telop";
   const items: Record<string, FusedItem> = {
@@ -991,7 +993,14 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
             const clean = Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== null && v !== undefined && v !== ""));
             patch({ style_override: Object.keys(clean).length ? clean : null }, msg);
           };
-          const scalePct = Math.round(((ov.size_scale ?? 1) as number) * 100);
+          const scalePct = scaleDraft ?? Math.round(((ov.size_scale ?? 1) as number) * 100);
+          const commitScale = (pct: number) => {
+            const v = pct / 100;
+            const cur = ov.size_scale ?? 1;
+            setScaleDraft(null);
+            if (Math.abs(v - cur) < 0.001) return;
+            setOv({ size_scale: v === 1 ? null : v }, `字号已调为 ${pct}%`);
+          };
           return (
             <details className="style-ov">
               <summary>
@@ -1002,10 +1011,10 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
                 <span className="lbl">字号</span>
                 <div className="row" style={{ gap: 6 }}>
                   <input type="range" min={70} max={140} step={5} value={scalePct} style={{ flex: 1 }}
-                         onChange={(e) => {
-                           const v = Number(e.target.value) / 100;
-                           setOv({ size_scale: v === 1 ? null : v }, `字号已调为 ${e.target.value}%`);
-                         }} />
+                         onChange={(e) => setScaleDraft(Number(e.target.value))}
+                         onMouseUp={(e) => commitScale(Number((e.target as HTMLInputElement).value))}
+                         onTouchEnd={(e) => commitScale(Number((e.target as HTMLInputElement).value))}
+                         onKeyUp={(e) => commitScale(Number((e.target as HTMLInputElement).value))} />
                   <span className="dim" style={{ minWidth: 38, textAlign: "right" }}>{scalePct}%</span>
                 </div>
                 {isVert ? (<>

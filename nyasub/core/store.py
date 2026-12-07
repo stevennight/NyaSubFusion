@@ -3,7 +3,24 @@ import hashlib
 import json
 import os
 import threading
+import time
 from pathlib import Path
+
+
+def _replace_retry(tmp: Path, path: Path, tries: int = 8):
+    """Windows 下另一线程恰好在读同一文件时 os.replace 会瞬时抛 PermissionError，短暂退避重试即可。"""
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.015 * (i + 1))
 
 
 def save_json(path, obj, compact=False):
@@ -14,15 +31,21 @@ def save_json(path, obj, compact=False):
     text = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if compact else json.dumps(obj, ensure_ascii=False, indent=1)
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
-    os.replace(tmp, path)
+    _replace_retry(tmp, path)
 
 
 def load_json(path, default=None):
     path = Path(path)
     if not path.exists():
         return default
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    for i in range(6):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError:
+            if i == 5:
+                raise
+            time.sleep(0.015 * (i + 1))
 
 
 def write_text(path, text, encoding="utf-8"):
@@ -31,7 +54,7 @@ def write_text(path, text, encoding="utf-8"):
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with open(tmp, "w", encoding=encoding, newline="") as f:
         f.write(text)
-    os.replace(tmp, path)
+    _replace_retry(tmp, path)
 
 
 def digest(obj) -> str:

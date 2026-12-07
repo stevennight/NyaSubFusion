@@ -93,12 +93,16 @@ def _info_spot(it, vertical, w, h, px, py, boxes):
     x0, y0, x1, y1 = it["rect"]
     first = info_pos(it["rect"], vertical, px, py)
     if vertical:
-        # 竖排译文比原竖条矮时，在原竖条高度范围内垂直居中（视觉更对齐）；一样高或更高时贴顶边
+        # 竖排译文比原竖条矮时，在原竖条高度范围内垂直居中（视觉更对齐）；
+        # 一样高或手动拉高（max_rows）超出原竖条底边时，顺势上移对齐画布底边安全区，避免因底部越界被迫飞到画面顶部正中
         ref_y0, ref_h = y0 * py, (y1 - y0) * py
-        by = int(ref_y0 + max(0.0, (ref_h - h) / 2))
-        first = (first[0], first[1], by)
-        cands = [first, (8, int((x0 + x1) / 2 * px), int(y1 * py) + 10),
-                 (7, int(x1 * px) + 10, by), (9, int(x0 * px) - 10, by)]
+        by = int(max(12.0, min(py - h - 12.0, ref_y0 + max(0.0, (ref_h - h) / 2))))
+        # 外侧（靠画面边）优先：按实际宽度 w 判断外侧是否放得下，不往画面中间挤
+        left_c = (9, int(x0 * px) - 10, by)
+        right_c = (7, int(x1 * px) + 10, by)
+        outer, inner = (right_c, left_c) if (x0 + x1) / 2 > 0.5 else (left_c, right_c)
+        first = outer
+        cands = [outer, inner, (8, int((x0 + x1) / 2 * px), int(y1 * py) + 10)]
         # 同侧被同时间、同高度的另一条说明译文占住时（如并排的「作词 / 作曲」两列），沿该侧顺延排在它旁边，不飞到画面顶部正中
         same_band = [b for b in boxes
                      if min(it["end"], b["end"]) - max(it["start"], b["start"]) > 0.2
