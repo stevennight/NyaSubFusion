@@ -432,11 +432,6 @@ export function EditorPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [step, undo, redo, shiftRate, toggleFlag, deleteSel, duration]);
 
-  if (!d) return <div className="empty">加载中…</div>;
-  if (!cues.length) return <div className="empty">还没有字幕。先在「处理」里运行一次（右上角 ▶ 运行）。</div>;
-
-  const matches = (c: Cue) => FILTER_TEST[filter](c);
-  const counts = Object.fromEntries(FILTERS.map(([f]) => [f, cues.filter(FILTER_TEST[f]).length])) as Record<Filter, number>;
   const setOcrAvoid = useCallback((oid: string, avoid: boolean | null) => {
     if (!s.pid) return;
     const msg = avoid === true ? `${oid} 已设成强制避让（Ctrl+Z 撤销）`
@@ -444,6 +439,12 @@ export function EditorPage() {
       : `${oid} 已恢复自动避让`;
     edit(() => api.setOcrAvoid(s.pid!, oid, avoid), msg);
   }, [s.pid, edit]);
+
+  if (!d) return <div className="empty">加载中…</div>;
+  if (!cues.length) return <div className="empty">还没有字幕。先在「处理」里运行一次（右上角 ▶ 运行）。</div>;
+
+  const matches = (c: Cue) => FILTER_TEST[filter](c);
+  const counts = Object.fromEntries(FILTERS.map(([f]) => [f, cues.filter(FILTER_TEST[f]).length])) as Record<Filter, number>;
 
   const current = new Set(cues.filter((c) => time >= c.start && time < c.end).map((c) => c.id));
   const selected = cues.find((c) => c.id === sel) ?? null;
