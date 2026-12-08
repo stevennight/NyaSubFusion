@@ -28,7 +28,7 @@ const DROP_LBL: Record<string, string> = { junk: "杂讯", logo: "台标", scene
 
 type Span = [number, number];
 /** 「译文」条的新时间：和审校面板里改时间同一个接口（editCue 的 start / end / parts） */
-export type CueTimes = { start: number; end: number; parts?: Span[] };
+export type CueTimes = { start?: number; end?: number; parts?: Span[] };
 type Zone = { kind: "start" | "end" | "move" } | { kind: "seam"; k: number };
 type Snap = { t: number; what: string };
 /** 正在拖的那一条（松手前只是预览）；saving = 已松手、正在保存 */
@@ -310,7 +310,11 @@ export function Timeline(p: Props) {
         && (!l.parts || l.parts.every(([a, b], k) => near(a, o.parts![k][0]) && near(b, o.parts![k][1]))));
       if (!ok || same || segs.some(([a, b]) => b - a < MIN - 1e-6)) { setLive(null); busy.current = false; return; }
       setLive({ ...l!, snap: null, saving: true });   // 保存完、重新加载之前先停在新位置
-      p.onCueTime!(c.id, { start: l!.start, end: l!.end, ...(l!.parts ? { parts: l!.parts } : {}) })
+      const body: CueTimes = {};
+      if (!near(l!.start, o.start)) body.start = l!.start;
+      if (!near(l!.end, o.end)) body.end = l!.end;
+      if (l!.parts) body.parts = l!.parts;
+      p.onCueTime!(c.id, body)
         .finally(() => { setLive(null); busy.current = false; });
     };
     const up = () => finish(true);
@@ -361,10 +365,10 @@ export function Timeline(p: Props) {
   };
   const blk = (x: { start: number; end: number }) => ({ left: x.start * p.pps, width: Math.max(6, (x.end - x.start) * p.pps - 2) });
   // 展开时：时间重叠的块分行放，不互相盖住（不限行数）
-  const rowsOf = (items: { id: string; start: number; end: number }[]) => {
+  const rowsOf = (items: { id: string; start: number; end: number }[], eps = 0.01) => {
     const ends: number[] = [], row: Record<string, number> = {};
     for (const c of [...items].sort((a, b) => a.start - b.start)) {
-      let r = ends.findIndex((e) => e <= c.start + 0.01);
+      let r = ends.findIndex((e) => e <= c.start + eps);
       if (r < 0) r = ends.length;
       ends[r] = Math.max(ends[r] ?? 0, c.end);
       row[c.id] = r;
@@ -372,11 +376,11 @@ export function Timeline(p: Props) {
     return { row, n: Math.max(1, ends.length) };
   };
   // 时间连着重叠的一组块（a 和 b 重叠、b 和 c 重叠 → 一组）
-  const clustersOf = <T extends { start: number; end: number }>(items: T[]) => {
+  const clustersOf = <T extends { start: number; end: number }>(items: T[], eps = 0.01) => {
     const out: T[][] = [];
     let end = -1;
     for (const c of [...items].sort((a, b) => a.start - b.start)) {
-      if (out.length && c.start < end - 0.01) out[out.length - 1].push(c);
+      if (out.length && c.start < end - eps) out[out.length - 1].push(c);
       else out.push([c]);
       end = Math.max(out[out.length - 1].length === 1 ? c.end : end, c.end);
     }
@@ -400,10 +404,10 @@ export function Timeline(p: Props) {
     return groups;
   };
   const refRows = { sc: rowsOf(p.subs), so: rowsOf(p.ocr), sa: rowsOf(p.asr) };
-  // 原文 / 译文轨不变高：同时显示的几条（很少）在这一行里上下平分
+  // 原文 / 译文轨不变高：同时显示的几条（很少）在这一行里上下平分；用毫秒级精度暴露任何 >=1ms 的真实时间重叠
   const cueSlot: Record<string, { k: number; n: number }> = {};
-  for (const g of clustersOf(p.cues)) {
-    const r = rowsOf(g);
+  for (const g of clustersOf(p.cues, 0.0005)) {
+    const r = rowsOf(g, 0.0005);
     for (const c of g) cueSlot[c.id] = { k: r.row[c.id], n: r.n };
   }
   const cueBox = (id: string): React.CSSProperties => {

@@ -8,7 +8,7 @@ import { fmt, pct } from "../util";
 import { SubtitleOverlay, useSize, type OnMoveSub } from "./SubtitleOverlay";
 import { TimeJump } from "./TimeJump";
 
-export interface PlayerHandle { seek: (t: number) => void; toggle: () => void; playing: boolean }
+export interface PlayerHandle { seek: (t: number) => void; toggle: () => void; playing: boolean; currentTime: () => number }
 
 // 每一集播到哪：审校页、输出页共用，切到别的页面再回来、下次打开都从这里接着播
 const POS = "nyasub.pos.";
@@ -39,6 +39,8 @@ export const Player = forwardRef<PlayerHandle, {
   const hls = useRef<Hls | null>(null);
   const [frame, size] = useSize<HTMLDivElement>();
   const [time, setTime] = useState(0);
+  const timeRef = useRef(0);
+  const lastEmit = useRef(0);
   const [playing, setPlaying] = useState(false);
   const [src, setSrc] = useState<MediaInfo | null>(null);
   const [attached, setAttached] = useState(false);
@@ -52,7 +54,9 @@ export const Player = forwardRef<PlayerHandle, {
     const limit = src?.kind === "hls" && !src.complete ? Math.max(0, (src.seconds ?? 0) - 1) : Infinity;
     const to = Math.max(0, Math.min(t, limit));
     if (v) v.currentTime = to;
+    timeRef.current = to;
     setTime(to);
+    lastEmit.current = performance.now();
     onTime(to);
     if (s.pid) keepPos(s.pid, to, true);
   };
@@ -73,6 +77,7 @@ export const Player = forwardRef<PlayerHandle, {
     seek,
     toggle: () => { const v = video.current; if (v) (v.paused ? v.play() : v.pause()); },
     playing,
+    currentTime: () => timeRef.current,
   }), [playing, onTime, src]);
 
   // 问内核怎么播放；预览还在转时每 2 秒更新一次进度
@@ -127,26 +132,32 @@ export const Player = forwardRef<PlayerHandle, {
     }) | null;
     if (!playing || !v) return;
     let stop = false;
-    const sync = (t: number) => {
+    // 画面字幕层（SubtitleOverlay）每帧由 requestVideoFrameCallback 零延迟驱动；
+    // 发往外层页面（大字幕表 + 时间轴）的 onTime 在连续播放时适度节流（~50ms），避免 60fps 整页重渲拖慢切帧
+    const sync = (t: number, now: number) => {
+      timeRef.current = t;
       setTime(t);
-      onTime(t);
+      if (now - lastEmit.current >= 50) {
+        lastEmit.current = now;
+        onTime(t);
+      }
       if (s.pid) keepPos(s.pid, t);
     };
     if (typeof v.requestVideoFrameCallback === "function") {
       let id = 0;
-      const onFrame = (_now: DOMHighResTimeStamp, meta: { mediaTime?: number }) => {
+      const onFrame = (now: DOMHighResTimeStamp, meta: { mediaTime?: number }) => {
         if (stop) return;
         const t = typeof meta?.mediaTime === "number" && Number.isFinite(meta.mediaTime) ? meta.mediaTime : v.currentTime;
-        sync(t);
+        sync(t, now);
         id = v.requestVideoFrameCallback!(onFrame);
       };
       id = v.requestVideoFrameCallback(onFrame);
       return () => { stop = true; v.cancelVideoFrameCallback?.(id); };
     }
     let raf = 0;
-    const tick = () => {
+    const tick = (now: DOMHighResTimeStamp) => {
       if (stop) return;
-      sync(v.currentTime);
+      sync(v.currentTime, now);
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -166,9 +177,25 @@ export const Player = forwardRef<PlayerHandle, {
           <video ref={video} src={direct ? api.videoUrl(s.pid) : undefined} preload="auto"
                  style={{ visibility: ready ? "visible" : "hidden" }}
                  onPlay={() => { setPlaying(true); onPlaying?.(true); }}
-                 onPause={(e) => { setPlaying(false); onPlaying?.(false); if (s.pid) keepPos(s.pid, e.currentTarget.currentTime, true); }}
+                 onPause={(e) => {
+                   const t = e.currentTarget.currentTime;
+                   timeRef.current = t;
+                   setTime(t);
+                   lastEmit.current = performance.now();
+                   onTime(t);
+                   setPlaying(false);
+                   onPlaying?.(false);
+                   if (s.pid) keepPos(s.pid, t, true);
+                 }}
                  onLoadedMetadata={() => { applyRate(); restore(); }}
-                 onSeeked={(e) => { const t = e.currentTarget.currentTime; setTime(t); onTime(t); if (s.pid && restored.current) keepPos(s.pid, t, true); }} />
+                 onSeeked={(e) => {
+                   const t = e.currentTarget.currentTime;
+                   timeRef.current = t;
+                   setTime(t);
+                   lastEmit.current = performance.now();
+                   onTime(t);
+                   if (s.pid && restored.current) keepPos(s.pid, t, true);
+                 }} />
         )}
         {building && !canAttach && (
           <div className="wait">

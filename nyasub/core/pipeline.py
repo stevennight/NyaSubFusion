@@ -441,9 +441,21 @@ class Run:
         from ..llm.translate import shown
 
         ann = res.get("annotate") or {"cues": shown((res.get("translate") or {}).get("cues", [])), "tokens": {}}
-        boxes = self._hardsub_boxes(res.get("ocr_refine") or [], fused, ann.get("rects"), ann["cues"]) if fused else []
+        cues = ann["cues"]
+        if res.get("translate") and any(c.get("manual_time") and "manual_end" not in c for c in cues):
+            fresh = {
+                c["id"]: c
+                for c in apply_edits(shown(res["translate"]["cues"]), load_json(self.proj / "edits.json", {}), self.src)
+            }
+            cues = [
+                dict(c, manual_start=fc.get("manual_start", False), manual_end=fc.get("manual_end", False),
+                     manual_time=fc.get("manual_time", False))
+                if "manual_end" not in c and (fc := fresh.get(c["id"])) is not None else c
+                for c in cues
+            ]
+        boxes = self._hardsub_boxes(res.get("ocr_refine") or [], fused, ann.get("rects"), cues) if fused else []
         self._learn_words()
-        return ann["cues"], ann["tokens"], aspect, boxes
+        return cues, ann["tokens"], aspect, boxes
 
     def _learn_words(self):
         """术语表里的译名（人名、地名…）告诉译文语言的分词，折行时不把一个名字拆开（“加贺 / 市内”）。"""

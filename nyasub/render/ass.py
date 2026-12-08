@@ -108,7 +108,7 @@ def _info_spot(it, vertical, w, h, px, py, boxes):
         cands = [first, second, (8, int((x0 + x1) / 2 * px), int(y1 * py) + 10)]
         # 同侧被同时间、同高度的另一条说明译文占住时（如并排的「作词 / 作曲」两列），沿该侧顺延排在它旁边，不飞到画面顶部正中
         same_band = [b for b in boxes
-                     if min(it["end"], b["end"]) - max(it["start"], b["start"]) > 0.2
+                     if _overlaps_t(it, b)
                      and b["top"] < by + h and b["bottom"] > by]
         left_slides, right_slides = [], []
         lx = int(x0 * px) - 10
@@ -151,7 +151,7 @@ def _info_spot(it, vertical, w, h, px, py, boxes):
         if x0 * px < bx0 + w and bx0 < x1 * px and y0 * py < by0 + h and by0 < y1 * py:
             return False
         for b in boxes:
-            if min(it["end"], b["end"]) - max(it["start"], b["start"]) <= 0.2:
+            if not _overlaps_t(it, b):
                 continue
             if b["x1"] <= bx0 or b["x0"] >= bx0 + w or b["bottom"] <= by0 or b["top"] >= by0 + h:
                 continue
@@ -335,8 +335,12 @@ def _dock_pos(an, w, h, px, py, margin_h=46, margin_v=46):
     return x, y, bx0, by0
 
 
-def _box(start, end, x0, x1, top, bottom, tall=False):
-    return {"start": start, "end": end, "x0": x0, "x1": x1, "top": top, "bottom": bottom, "tall": tall}
+_HARDSUB_OVERLAP_TH = 0.2   # 原画面硬字幕（OCR 淡出尾影）：重叠 >200ms 才避让
+_SUB_OVERLAP_TH = 0.02      # 已排中文字幕之间：重叠 >20ms（2 厘秒，ASS 可见帧级）即错层避让，杜绝同像素字压字
+
+
+def _box(start, end, x0, x1, top, bottom, tall=False, min_ov=_HARDSUB_OVERLAP_TH):
+    return {"start": start, "end": end, "x0": x0, "x1": x1, "top": top, "bottom": bottom, "tall": tall, "min_ov": min_ov}
 
 
 def avoid_margin(item, boxes, base, x0, x1, height, py):
@@ -348,7 +352,7 @@ def avoid_margin(item, boxes, base, x0, x1, height, py):
         for b in boxes:
             if b.get("tall"):
                 continue
-            if min(item["end"], b["end"]) - max(item["start"], b["start"]) <= 0.2:
+            if not _overlaps_t(item, b):
                 continue
             if b["x1"] < x0 - 20 or b["x0"] > x1 + 20:
                 continue
@@ -365,7 +369,7 @@ def slide_x(item, boxes, base, w, height, px, py):
     """台词只是左右擦到一块画面字（右下角的人名条）时，原高度往左 / 右挪开，比整块推到画面中间好。
     返回挪到的中心 x；挪得太远（超过画面宽的 1/5）、出画面、挪了还撞的返回 None。"""
     top, bottom = py - base - height, py - base
-    hits = [b for b in boxes if min(item["end"], b["end"]) - max(item["start"], b["start"]) > 0.2
+    hits = [b for b in boxes if _overlaps_t(item, b)
             and b["top"] < bottom and b["bottom"] > top]
     if not hits:
         return None
@@ -386,7 +390,7 @@ def _dock_stack(an, w, h, px, py, boxes, item, margin_h=46, margin_v=46):
     for _ in range(6):
         hits = [
             b for b in boxes
-            if min(item["end"], b["end"]) - max(item["start"], b["start"]) > 0.2
+            if _overlaps_t(item, b)
             and b["x1"] > bx0 and b["x0"] < bx0 + w
             and b["bottom"] > by0 and b["top"] < by0 + h
         ]
@@ -407,8 +411,9 @@ def _dock_stack(an, w, h, px, py, boxes, item, margin_h=46, margin_v=46):
     return x, y, bx0, by0
 
 
-def _overlaps_t(a, b, th=0.2):
-    return min(a["end"], b["end"]) - max(a["start"], b["start"]) > th
+def _overlaps_t(a, b, th=None):
+    limit = b.get("min_ov", _HARDSUB_OVERLAP_TH) if th is None else th
+    return min(a["end"], b["end"]) - max(a["start"], b["start"]) > limit
 
 
 def _hits_boxes(boxes, item, bx0, by0, w, h, pad_x=0, pad_y=0):
@@ -766,14 +771,16 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
 
     def _order_key(it):
         pl = it.get("placement") or ("near" if it.get("kind") == "info" else "bottom")
-        if it.get("telop_bound"):
+        if it.get("pos"):
             rank = 0
-        elif pl == "near" or it.get("near"):
+        elif it.get("telop_bound"):
             rank = 1
-        elif pl == "dock" or it.get("align"):
+        elif pl == "near" or it.get("near"):
             rank = 2
-        else:
+        elif pl == "dock" or it.get("align"):
             rank = 3
+        else:
+            rank = 4
         return (rank, it["start"])
 
     placed = []
@@ -808,7 +815,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 mv = avoid_margin(it, boxes, margin_v, px / 2 - w / 2, px / 2 + w / 2, h, py)
                 bx0, by0 = _clamp_box((px - w) / 2, py - mv - h, w, h, px, py)
             if profile.avoid_hardsub or placement != "near":
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
             valign = it.get("text_align") or "start"
             placed.append({
                 "kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
@@ -833,6 +840,8 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             an, x, y = _apply_text_align(pos_an, ax, ay, bx0, w, it.get("text_align"))
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
+            if profile.avoid_hardsub or placement != "near":
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
             continue
 
         if it.get("align"):  # 九宫格停靠（来自版式 placement="dock" 或单条手动指定），同停靠区重叠自动顺延叠放
@@ -842,7 +851,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             if profile.avoid_hardsub or placement != "near":
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
             continue
 
         if ref_rect:  # 画面附着层：贴着原画面字框（info 说明或自动/手动绑定的 telop 硬字幕台词）
@@ -854,7 +863,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             if profile.avoid_hardsub or placement != "near":
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
             continue
 
         if placement == "near":  # near 版式但没有画面框：退回到画面顶部正中（支持多条叠加）
@@ -863,7 +872,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             if profile.avoid_hardsub:
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
             continue
 
         # 纯声道底部台词：2D 自由槽位排布（默认底边 → 障碍物下方微沉 → 左右微挪 → 空闲缝隙/上方 → 顶边兜底）
@@ -879,7 +888,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
         else:
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": mv, "rows": rows, "ruby": ruby})
-        boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h))
+        boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
     return px, py, used, placed
 
 

@@ -290,13 +290,29 @@ export function EditorPage() {
               r.changed ? { label: "撤销 (Ctrl+Z)", run: () => undoRedoRef.current("undo") } : undefined);
     } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); } finally { setUnifying(false); }
   }, [s, unifying]);
-  const insertAt = useCallback(() => s.pid && edit(() => api.insertCue(s.pid!, { start: Math.round(time * 100) / 100, end: Math.round((time + 2) * 100) / 100 }), "已插入一条空字幕"), [s.pid, edit, time]);
+  const insertAt = useCallback(() => {
+    if (!s.pid) return;
+    const r3 = (x: number) => Math.round(x * 1000) / 1000;
+    const raw = player.current?.currentTime() ?? timeRef.current;
+    // 播放头紧贴已有字幕结尾（±20ms 内）时对齐到该结尾，避免低精度舍入倒退嵌进前一条尾巴
+    let snapEnd: number | null = null, best = 0.02;
+    for (const c of cuesRef.current) {
+      const d = Math.abs(c.end - raw);
+      if (d <= best) { best = d; snapEnd = c.end; }
+    }
+    const start = r3(snapEnd ?? raw);
+    const nextStart = cuesRef.current
+      .filter((c) => c.start >= start + 0.4 && c.start < start + 2)
+      .reduce((m, c) => Math.min(m, c.start), Infinity);
+    const end = r3(Number.isFinite(nextStart) ? nextStart : start + 2);
+    edit(() => api.insertCue(s.pid!, { start, end }), "已插入一条空字幕");
+  }, [s.pid, edit]);
 
   // 上一条 / 下一条：在列表里现在显示的（筛选后的）那些里走；选中的不在里面（还没选、被筛掉了）就从播放位置往前 / 往后找
   const step = useCallback((dir: number) => {
     const shown = cues.filter(FILTER_TEST[filter]);
     const i = shown.findIndex((c) => c.id === sel);
-    const t = timeRef.current;
+    const t = player.current?.currentTime() ?? timeRef.current;
     const n = i >= 0 ? shown[Math.max(0, Math.min(shown.length - 1, i + dir))]
       : dir > 0 ? (shown.find((c) => c.end > t) ?? shown[shown.length - 1])
       : ([...shown].reverse().find((c) => c.start < t) ?? shown[0]);
@@ -409,7 +425,7 @@ export function EditorPage() {
   }, [time, follow, filter, cues]);  // eslint-disable-line react-hooks/exhaustive-deps
   // M：标记正在播的这一条（有问题、回头再看）；刚播完的也算（反应慢了一点），都没有就标选中的那条
   const toggleFlag = useCallback(() => {
-    const t = timeRef.current, all = cuesRef.current;
+    const t = player.current?.currentTime() ?? timeRef.current, all = cuesRef.current;
     const here = all.filter((c) => t >= c.start && t < c.end).sort((a, b) => b.start - a.start)[0]
       ?? all.filter((c) => c.end <= t && t - c.end < 2).sort((a, b) => b.end - a.end)[0]
       ?? all.find((c) => c.id === sel);
@@ -455,7 +471,8 @@ export function EditorPage() {
       if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !mod && !e.altKey) { e.preventDefault(); step(e.key === "ArrowUp" ? -1 : 1); }
       if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !mod && !e.altKey) {
         e.preventDefault();
-        const to = timeRef.current + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 2);
+        const curT = player.current?.currentTime() ?? timeRef.current;
+        const to = curT + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 2);
         player.current?.seek(Math.max(0, duration ? Math.min(duration, to) : to));
       }
       if ((e.key === "m" || e.key === "M") && !mod && !e.altKey) toggleFlag();
@@ -954,7 +971,11 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
     if (edge === 0 && i > 0) ps[i - 1][1] = v;
     if (edge === 1 && i < ps.length - 1) ps[i + 1][0] = v;
     if (ps.some(([a, b]) => b - a < 0.2)) { s.setError("每段至少要 0.2 秒，而且不能和相邻的段颠倒"); return; }
-    patch({ start: ps[0][0], end: ps[ps.length - 1][1], ...(multi ? { parts: ps } : {}) }, "时间已保存");
+    const body: Record<string, unknown> = {};
+    if (Math.abs(ps[0][0] - cue.start) >= 0.0005) body.start = ps[0][0];
+    if (Math.abs(ps[ps.length - 1][1] - cue.end) >= 0.0005) body.end = ps[ps.length - 1][1];
+    if (multi) body.parts = ps;
+    patch(body, "时间已保存");
   };
   const retranslate = () => onRetranslate(instr);
   const relisten = () => onRelisten(instr);

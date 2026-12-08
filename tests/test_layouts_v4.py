@@ -408,3 +408,91 @@ def test_dual_track_extend_short_and_cross_track_trim(tmp_path):
     out_srt = tmp_path / "wysiwyg.srt"
     srt.write(out_srt, [by["q8"]])
     assert "00:00:40,000 --> 00:00:40,450" in out_srt.read_text(encoding="utf-8-sig")
+
+
+def test_per_edge_manual_time_pos_speech_trim_and_sub_collision():
+    """全局防重叠闭环：
+    1. 只改过 start（即使历史记录同时带了未变的 end）或从机器候选（sources 非空）新建的字幕，manual_end=False，未动过的机器尾影照常修剪；
+    2. 批量平移（_bulk_shifted=True）不锁死 manual_end；真正手动改过 end 或纯手工插入空字幕（无 sources）保留 manual_end=True；
+    3. 下屏微调过 pos 的台词仍参与顺序台词修剪与 _extend_short 阻挡，而移到上屏的 pos 台词不被底边台词误剪；
+    4. ass.place 对原画面硬字幕保持 200ms 尾影容差，但对已排中文字幕（含 pos 字幕）收紧到 20ms，杜绝可见短重叠同像素字压字。"""
+    from nyasub.core import edits as edits_mod
+
+    cfg = config.Config()
+    prof = cfg.render.profiles[0]
+    ocr_rects = {
+        "o1": {"id": "o1", "start": 1.0, "end": 5.07, "rect": [0.25, 0.88, 0.75, 0.96], "vertical": False},
+        "o2": {"id": "o2", "start": 5.0, "end": 8.0, "rect": [0.25, 0.88, 0.75, 0.96], "vertical": False},
+        "o3": {"id": "o3", "start": 10.0, "end": 13.05, "rect": [0.25, 0.88, 0.75, 0.96], "vertical": False},
+        "o4": {"id": "o4", "start": 13.0, "end": 16.0, "rect": [0.25, 0.88, 0.75, 0.96], "vertical": False},
+        "o5": {"id": "o5", "start": 21.24, "end": 23.5, "rect": [0.30, 0.88, 0.70, 0.96], "vertical": False},
+    }
+    raw_cues = [
+        # q1：历史编辑只改了 start（1.2 -> 1.0），end=5.07 未改；与 q2（5.0..8.0）的 70ms OCR 尾影应自动修剪
+        {"id": "q1", "start": 1.2, "end": 5.07, "type": "dialogue", "onscreen": True, "sources": ["o1"],
+          "orig": {"lang": "ja", "text": "先輩も教えてくれて"}, "tr": {"zh-Hans": {"text": "前辈也告诉了我"}}},
+        {"id": "q2", "start": 5.0, "end": 8.0, "type": "dialogue", "onscreen": True, "sources": ["o2"],
+          "orig": {"lang": "ja", "text": "通うようになりました"}, "tr": {"zh-Hans": {"text": "就常来这里了"}}},
+        # q3：下屏微调过 pos=[0.5, 0.83]，与 q4 有 50ms 尾影重叠，应纳入顺序修剪；且前面的短句 q3_pre 不得延长穿过 q3
+        {"id": "q3_pre", "start": 9.5, "end": 9.9, "type": "dialogue", "onscreen": False, "sources": ["c0"],
+          "orig": {"lang": "ja", "text": "ほら"}, "tr": {"zh-Hans": {"text": "你看"}}},
+        {"id": "q3", "start": 10.0, "end": 13.05, "type": "dialogue", "onscreen": True, "sources": ["o3"],
+          "orig": {"lang": "ja", "text": "ママが怒るよ"}, "tr": {"zh-Hans": {"text": "妈妈会生气的"}}},
+        {"id": "q4", "start": 13.0, "end": 16.0, "type": "dialogue", "onscreen": True, "sources": ["o4"],
+          "orig": {"lang": "ja", "text": "本当にやりたいの？"}, "tr": {"zh-Hans": {"text": "你真的想做吗？"}}},
+        # q5：对应硬字幕 o5（21.24..23.5）；前面将从语音候选 a1 新建 u1（20.5..21.48，仅拖过 start=20.4）
+        {"id": "q5", "start": 21.24, "end": 23.5, "type": "dialogue", "onscreen": True, "sources": ["o5"],
+          "orig": {"lang": "ja", "text": "数えました"}, "tr": {"zh-Hans": {"text": "我数过"}}},
+        # q6 / q7：用户真手动把 q6.end 拉到 32.06，与 q7（32.0..34.0）产生 60ms 真实手工重叠
+        {"id": "q6", "start": 30.0, "end": 31.8, "type": "dialogue", "onscreen": False, "sources": ["c6"],
+          "orig": {"lang": "ja", "text": "それは大砲だよ"}, "tr": {"zh-Hans": {"text": "那是大炮哦"}}},
+        {"id": "q7", "start": 32.0, "end": 34.0, "type": "dialogue", "onscreen": False, "sources": ["c7"],
+          "orig": {"lang": "ja", "text": "大砲？"}, "tr": {"zh-Hans": {"text": "大炮？"}}},
+    ]
+    ed = {
+        "cues": {
+            "q1": {"start": 1.0, "end": 5.07},         # 仅 start 变了，end 与原值相同
+            "q3": {"pos": [0.5, 0.83]},                # 下屏微调位置
+            "u1": {"start": 20.4, "end": 21.48},       # 机器来源新建后仅改了 start
+            "q6": {"end": 32.06},                      # 真正手动拉长了 end（重叠 60ms）
+        },
+        "ops": [
+            {"op": "insert", "id": "u1", "start": 20.5, "end": 21.48, "type": "dialogue",
+             "orig": "数えてた？", "tr": {"zh-Hans": "你数过吗？"}, "sources": ["a1"]},
+        ],
+    }
+    cues = edits_mod.apply(raw_cues, ed, "ja")
+    c_by = {c["id"]: c for c in cues}
+    assert c_by["q1"]["manual_start"] is True and c_by["q1"]["manual_end"] is False
+    assert c_by["u1"]["manual_start"] is True and c_by["u1"]["manual_end"] is False
+    assert c_by["q6"]["manual_end"] is True
+
+    items = layout.build(cues, prof, cfg, "ja", ocr_rects=ocr_rects)
+    by = {it["cue"]: it for it in items}
+    # 1. 未改过 end 的机器尾影全部修剪干净
+    assert by["q1"]["end"] == 5.0
+    assert by["u1"]["end"] == 21.24
+    # 2. 下屏 pos 台词 q3 阻挡 q3_pre 延长，且自身 50ms 尾影被 q4 修剪
+    assert by["q3_pre"]["end"] <= 10.0
+    assert by["q3"]["end"] == 13.0
+    # 3. 真正手动调过的 q6.end=32.06 原样保留；但 ass.place 识别出 60ms (>20ms) 字幕重叠，自动 2D 避让（横移或错层）绝不字压字
+    assert by["q6"]["end"] == 32.06
+    px, py, used, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, list(ocr_rects.values()))
+    p_by = {p["item"]["cue"]: p for p in placed}
+
+    def box2d(p):
+        rows = p["rows"]
+        w = max((r["width"] for r in rows), default=0)
+        h = sum(r["height"] for r in rows)
+        an = p.get("an") or 2
+        if p.get("x") is not None and p.get("y") is not None:
+            x, y = p["x"], p["y"]
+            x0 = x if an % 3 == 1 else (x - w / 2 if an % 3 == 2 else x - w)
+            y0 = y - h if an <= 3 else (y - h / 2 if an <= 6 else y)
+        else:
+            mv = p.get("margin_v") or 46
+            x0, y0 = px / 2 - w / 2, py - mv - h
+        return x0, y0, x0 + w, y0 + h
+
+    r6, r7 = box2d(p_by["q6"]), box2d(p_by["q7"])
+    assert r6[2] <= r7[0] or r7[2] <= r6[0] or r6[3] <= r7[1] or r7[3] <= r6[1]

@@ -56,11 +56,31 @@ def _fields(cues, fields):
         if e.get("delete"):
             continue
         c = dict(c, tr={k: dict(v) for k, v in c.get("tr", {}).items()}, orig=dict(c["orig"]))
+        old_s, old_e, old_p = float(c["start"]), float(c["end"]), c.get("parts")
         for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override") + tuple(SEG_KEYS):
             if k in e:
                 c[k] = e[k]
-        if "start" in e or "end" in e or "parts" in e:
-            c["manual_time"] = True
+        if not e.get("_bulk_shifted"):
+            ms = bool(c.get("manual_start"))
+            me = bool(c.get("manual_end"))
+            mp = bool(c.get("manual_parts"))
+            if "start" in e and abs(float(e["start"]) - old_s) > 1e-4:
+                ms = True
+            if "end" in e and abs(float(e["end"]) - old_e) > 1e-4:
+                me = True
+            if "parts" in e and e["parts"]:
+                if abs(float(e["parts"][0][0]) - old_s) > 1e-4:
+                    ms = True
+                if abs(float(e["parts"][-1][1]) - old_e) > 1e-4:
+                    me = True
+                if e["parts"] != old_p:
+                    mp = True
+            if ms or me or mp or c.get("manual_time"):
+                c["manual_start"] = ms
+                c["manual_end"] = me
+                if mp:
+                    c["manual_parts"] = True
+                c["manual_time"] = bool(ms or me or mp)
         if "orig" in e:
             c["orig"]["text"] = e["orig"]
         for code, text in (e.get("tr") or {}).items():
@@ -100,6 +120,10 @@ def _split(cues, op):
         a, b = copy.deepcopy(c), copy.deepcopy(c)
         a["id"], b["id"] = c["id"] + "a", c["id"] + "b"
         a["end"] = b["start"] = op["at"]
+        a["manual_start"] = bool(c.get("manual_start", c.get("manual_time", False)))
+        a["manual_end"] = True
+        b["manual_start"] = True
+        b["manual_end"] = bool(c.get("manual_end", c.get("manual_time", False)))
         a["manual_time"] = b["manual_time"] = True
         oa, ob = (op.get("orig") or [c["orig"]["text"], ""])[:2]
         a["orig"]["text"], b["orig"]["text"] = oa, ob
@@ -119,9 +143,14 @@ def _merge(cues, op):
     if len(group) < 2:
         return cues
     group.sort(key=lambda c: c["start"])
+    first_c = min(group, key=lambda c: c["start"])
+    last_c = max(group, key=lambda c: c["end"])
     head = copy.deepcopy(group[0])
-    head["start"] = min(c["start"] for c in group)
-    head["end"] = max(c["end"] for c in group)
+    head["start"] = first_c["start"]
+    head["end"] = last_c["end"]
+    ms = bool(first_c.get("manual_start", first_c.get("manual_time", False)))
+    me = bool(last_c.get("manual_end", last_c.get("manual_time", False)))
+    head["manual_start"], head["manual_end"], head["manual_time"] = ms, me, bool(ms or me)
     head["orig"]["text"] = "\n".join(c["orig"]["text"] for c in group if c["orig"]["text"])
     codes = {k for c in group for k in c.get("tr", {})}
     head["tr"] = {k: {"text": "\n".join(c["tr"][k]["text"] for c in group if c.get("tr", {}).get(k, {}).get("text"))}
@@ -162,11 +191,13 @@ def _insert(cues, op, src_lang, fields=None):
         while f"{cid}_{k}" in used:
             k += 1
         cid = f"{cid}_{k}"
+    # 纯手工插入的空字幕（无机器来源 sources）起止由用户指定；从画面字/语音/字幕轨新建或恢复的条目沿用机器候选时间
+    pure_manual = not bool(op.get("sources"))
     cue = {"id": cid, "start": op["start"], "end": op["end"], "type": op.get("type", "dialogue"),
            "sources": list(op.get("sources") or []), "onscreen": bool(op.get("onscreen")),
            "orig": {"lang": src_lang, "text": op.get("orig", "")},
            "tr": {k: {"text": v} for k, v in (op.get("tr") or {}).items()}, "flags": ["manual"], "review": "todo",
-           "manual_time": True}
+           "manual_start": pure_manual, "manual_end": pure_manual, "manual_time": pure_manual}
     if op.get("rect"):  # 恢复的画面字：位置用它的框
         cue["rect"] = op["rect"]
     return cues + [cue]

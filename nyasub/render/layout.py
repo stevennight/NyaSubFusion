@@ -120,29 +120,60 @@ def _resolve_ocr_near(cue, ocr_rects, span=None):
     return max(rects, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
 
 
+_BOTTOM_SPEECH_BAND = [0.15, 0.72, 0.85, 0.98]
+
+
+def _rects_overlap(a, b):
+    return bool(a and b and min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1]))
+
+
+def _fixed_speech_region(it):
+    """固定层（fixed）中仍属于主台词流的条目在画面上的占用带（0~1）；说明牌、歌词停靠或移到中上屏的不返回。"""
+    if it.get("placement") != "bottom" or it.get("vertical") is True:
+        return None
+    if it.get("pos"):
+        px_n, py_n = it["pos"]
+        return [max(0.0, px_n - 0.22), max(0.0, py_n - 0.10), min(1.0, px_n + 0.22), min(1.0, py_n + 0.14)]
+    if it.get("align") is not None:
+        an = it["align"]
+        if an >= 4:
+            return None
+        xb = (0.0, 0.45) if an == 1 else ((0.55, 1.0) if an == 3 else (0.15, 0.85))
+        return [xb[0], 0.72, xb[1], 0.98]
+    if it.get("telop_bound") and it.get("near"):
+        return it["near"]
+    return None
+
+
 def _trim_sequential_speech(bottom, fixed):
-    """顺序交替的主台词流（纯声道 bottom 与绑定硬字幕的 telop_bound）在交界处的短尾影重叠（<=0.8s）：
-    - 同位置连续交替的 telop_bound ↔ telop_bound（淡出/OCR 尾影）：框重叠时把前一条结束修剪到后一条开始；
-    - 跨轨顺序交替的 bottom ↔ telop_bound（语音/软字幕尾音拖进硬字幕，或硬字幕尾影拖进纯声道）：
-      仅在首尾短重叠（<=0.8s）且后句起止均明显晚于前句时修剪前句结尾，不误伤真并发插话；
-    - 尊重用户手动改过时间的条目（manual_time=True 不被自动截断）。"""
-    speech = [(it, False) for it in bottom] + [(it, True) for it in fixed if it.get("telop_bound")]
+    """顺序交替的主台词流（纯声道 bottom、绑定硬字幕的 telop_bound、以及留在下屏微调过 pos/align 的台词）在交界处的短尾影重叠（<=0.8s）：
+    - 同区域连续交替的主台词（淡出/OCR 尾影或语音尾音）：仅在首尾短重叠（<=0.8s）且后句起止均明显晚于前句时，把前句结束修剪到后句开始；
+    - 仅当用户真正手动调整过前句的结束时间（manual_end=True）时保留原值，只改过开头或从机器候选恢复的条目照常修剪尾影。"""
+    speech = [(it, False, _BOTTOM_SPEECH_BAND) for it in bottom]
+    for it in fixed:
+        reg = _fixed_speech_region(it)
+        if reg is not None:
+            speech.append((it, True, reg))
     speech.sort(key=lambda x: (x[0]["start"], x[0]["end"]))
-    for i, (a, a_telop) in enumerate(speech):
-        if a.get("manual_time"):
+    for i, (a, a_fixed, ra) in enumerate(speech):
+        if a.get("manual_end"):
             continue
-        ra = a.get("near") if a_telop else None
-        for b, b_telop in speech[i + 1:]:
+        for b, b_fixed, rb in speech[i + 1:]:
             if b["start"] >= a["end"]:
                 break
-            if not a_telop and not b_telop:
+            if not a_fixed and not b_fixed:
                 continue  # bottom ↔ bottom 已由 _resolve_overlaps 处理
             ov_t = min(a["end"], b["end"]) - max(a["start"], b["start"])
             if not (0 < ov_t <= 0.8 and b["start"] > a["start"] + 0.3 and b["end"] > a["end"] + 0.3):
                 continue
-            if a_telop and b_telop:
-                rb = b.get("near")
-                if not (ra and rb and min(ra[2], rb[2]) > max(ra[0], rb[0]) and min(ra[3], rb[3]) > max(ra[1], rb[1])):
+            if a_fixed and b_fixed:
+                if not _rects_overlap(ra, rb):
+                    continue
+            else:
+                # bottom ↔ fixed：自动绑定的 telop_bound 无论硬字幕在画面上屏或下屏都属同一主台词流；
+                # 若 fixed 是用户手动挪了 pos/align，则仅在仍处于下屏台词带时修剪，不误剪用户刻意挪到上屏的并发句
+                fx, freg = (a, ra) if a_fixed else (b, rb)
+                if not fx.get("telop_bound") and not _rects_overlap(_BOTTOM_SPEECH_BAND, freg):
                     continue
             a["end"] = b["start"]
             break
@@ -167,8 +198,11 @@ def build(cues, profile, cfg, src_code, tokens=None, ocr_rects=None):
     fixed = [m for m in all_items if is_fixed(m)]
     bottom = _resolve_overlaps([m for m in all_items if not is_fixed(m)], merge=profile.simultaneous == "merge")
     _trim_sequential_speech(bottom, fixed)
-    telop_blockers = [m for m in fixed if m.get("telop_bound")]
-    bottom = _extend_short(bottom, profile.min_duration, blockers=telop_blockers)
+    speech_blockers = [
+        m for m in fixed
+        if (reg := _fixed_speech_region(m)) is not None and _rects_overlap(_BOTTOM_SPEECH_BAND, reg)
+    ]
+    bottom = _extend_short(bottom, profile.min_duration, blockers=speech_blockers)
     return bottom + fixed
 
 
@@ -372,6 +406,9 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
     ass_layer = 1 if placement == "near" else 0
     kind = "info" if placement == "near" else "main"
 
+    cue_ms = bool(cue["manual_start"]) if "manual_start" in cue else bool(cue.get("manual_time"))
+    cue_me = bool(cue["manual_end"]) if "manual_end" in cue else bool(cue.get("manual_time"))
+    cue_mt = bool(cue.get("manual_time") or cue_ms or cue_me)
     style_ov = cue.get("style_override") if isinstance(cue.get("style_override"), dict) else None
     # placement == "near"：整块贴在画面字旁，不按 max_lines 切分成多屏（与旧说明文字行为一致）
     if placement == "near":
@@ -401,7 +438,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
             "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
             "text": first_shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
             "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
-            "manual_time": bool(cue.get("manual_time")),
+            "manual_time": cue_mt, "manual_start": cue_ms, "manual_end": cue_me,
         }]
 
     # 主图层：第一个译文层（没有就第一个非转写层），决定怎么拆
@@ -471,9 +508,12 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
                 "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
                 "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
                 "sources": cue.get("sources", []), "onscreen": seg_on,
-                "manual_time": bool(cue.get("manual_time")),
+                "manual_time": cue_mt, "manual_start": False, "manual_end": False,
             })
         t0 += d
+    if out:
+        out[0]["manual_start"] = cue_ms
+        out[-1]["manual_end"] = cue_me
     return out
 
 
@@ -537,7 +577,7 @@ def _resolve_overlaps(items, min_dur=0.6, merge=False):
             prev["sources"] = prev.get("sources", []) + c.get("sources", [])
             continue
         for p in out:
-            if p["end"] > c["start"] and c["start"] - p["start"] >= min_dur:
+            if not p.get("manual_end") and p["end"] > c["start"] and c["start"] - p["start"] >= min_dur:
                 p["end"] = c["start"]
         out.append(dict(c))
     return out
