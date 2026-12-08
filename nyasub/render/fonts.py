@@ -2,7 +2,8 @@
 
 ASS 注音要逐块定位，宽度算准了，注音才能正好在底字上方。libass（与 VSFilter 兼容）把字号当作
 字体的 usWinAscent + usWinDescent 高度，所以 1 个字体单位 = 字号 / (winAscent + winDescent) 像素。
-找不到字体时退回估算：全角字 1 个字号，半角 0.55 个字号。
+找不到字体时先按常见系统 CJK 无衬线字体回退测量（与 libass / 浏览器实际回退一致），均未安装时按
+em_scale ≈ 0.75 估算（全角 0.75 字号，半角约 0.41 字号）。
 """
 import os
 import sys
@@ -103,37 +104,68 @@ def find(family, bold=False):
     return idx.get(name)
 
 
+# 请求字体未安装时（例如 macOS / Linux 上样式沿用默认的 Microsoft YaHei / Yu Gothic），
+# 按常见系统 CJK 无衬线字体回退测量，避免字宽虚胖 ~32% 导致碰撞误判与预览字号偏大。
+_FALLBACK_FONTS = (
+    "PingFang SC",
+    "Hiragino Sans",
+    "Hiragino Kaku Gothic ProN",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Noto Sans CJK JP",
+    "Noto Sans JP",
+    "Microsoft YaHei",
+    "Yu Gothic",
+    "WenQuanYi Zen Hei",
+    "WenQuanYi Micro Hei",
+)
+_FALLBACK_EM_SCALE = 0.75
+
+
 class Metrics:
     def __init__(self, family):
         self.family = family
         self.cmap = None
-        hit = find(family)
-        if not hit:
-            return
+        self._exact = False
+        req = (family or "").strip()
+        cands = ([req] if req else []) + [fb for fb in _FALLBACK_FONTS if fb.lower() != req.lower()]
         from fontTools.ttLib import TTFont
 
-        try:
-            face = TTFont(hit[0], fontNumber=hit[1], lazy=True)
-            os2 = face["OS/2"]
-            self.units = (os2.usWinAscent + os2.usWinDescent) or face["head"].unitsPerEm
-            self.em = face["head"].unitsPerEm
-            self.cmap = face.getBestCmap()
-            self.hmtx = face["hmtx"].metrics
-        except Exception:
-            self.cmap = None
+        for cand in cands:
+            hit = find(cand)
+            if not hit:
+                continue
+            try:
+                face = TTFont(hit[0], fontNumber=hit[1], lazy=True)
+                os2 = face["OS/2"]
+                units = (os2.usWinAscent + os2.usWinDescent) or face["head"].unitsPerEm
+                em = face["head"].unitsPerEm
+                cmap = face.getBestCmap()
+                if not cmap or not units:
+                    continue
+                self.units = units
+                self.em = em
+                self.cmap = cmap
+                self.hmtx = face["hmtx"].metrics
+                self._exact = cand == req
+                break
+            except Exception:
+                continue
 
     @property
     def found(self):
-        return self.cmap is not None
+        return self.cmap is not None and self._exact
 
     @property
     def em_scale(self):
         """ASS 的字号是字体整体高度（上伸 + 下伸），浏览器的字号是 em：浏览器里要乘这个比例才和播放器里一样大。"""
-        return self.em / self.units if self.cmap else 1.0
+        return self.em / self.units if self.cmap else _FALLBACK_EM_SCALE
 
     def width(self, text, size):
         if not self.cmap:
-            return sum(size if ord(c) > 0x2E7F else size * 0.55 for c in text)
+            eff = size * _FALLBACK_EM_SCALE
+            return sum(eff if ord(c) > 0x2E7F else eff * 0.55 for c in text)
         total = 0.0
         for c in text:
             g = self.cmap.get(ord(c))

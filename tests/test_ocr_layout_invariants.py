@@ -4,7 +4,7 @@ from nyasub.core.config import Config, LayoutCfg, LayerCfg, ProfileCfg
 from nyasub.core.pipeline import Options, Run
 from nyasub.fusion.fuse import fuse
 from nyasub.llm.refine import box_at, fold_dups, match_moment, plan_moments
-from nyasub.render import ass, layout
+from nyasub.render import ass, fonts, layout
 from nyasub.sources import ocr
 
 
@@ -169,3 +169,41 @@ def test_explicit_near_overrides_dock_layout_and_per_row_and_info_local_avoidanc
     items_605 = layout.build([c_605], prof, cfg, "ja")
     _, _, _, placed_605 = ass.place(items_605, prof, cfg.render.styles, 16 / 9, hboxes_605)
     assert placed_605[0]["an"] == 1 and placed_605[0]["y"] > 950  # 紧贴原字正上方，不飞去 AN8(y=24)
+
+
+def test_missing_font_metrics_fallback_keeps_layout_stable_cross_platform(monkeypatch):
+    """非 Windows 环境未安装 Microsoft YaHei 时（系统 CJK 回退 / 无任何字体兜底），字宽与 em_scale 估算不虚胖。"""
+    cfg = Config()
+    prof = ProfileCfg(name="bilingual", default_layout="bilingual", type_layouts={"info": "info"})
+    c_467 = {"id": "q467", "start": 100.0, "end": 104.0, "type": "dialogue", "onscreen": True, "sources": ["o3"],
+             "orig": {"lang": "ja", "text": "ござをひいて\nままごとしたり"},
+             "tr": {"zh-Hans": {"text": "铺上草席\n玩过家家 做了各种各样的事"}}}
+    hboxes = [
+        {"id": "o1", "start": 100.0, "end": 105.0, "rect": [0.0727, 0.6472, 0.3742, 0.7333], "vertical": False},
+        {"id": "o2", "start": 100.0, "end": 105.0, "rect": [0.5664, 0.5958, 0.8688, 0.7333], "vertical": False},
+        {"id": "o3", "start": 100.0, "end": 104.0, "rect": [0.2133, 0.8347, 0.7867, 0.9764], "vertical": False},
+    ]
+    items_467 = layout.build([c_467], prof, cfg, "ja", ocr_rects={b["id"]: b for b in hboxes})
+
+    # 1) 完全无可用系统字体时：em_scale 走 0.75 兜底，字宽不按 1.0 虚胖，#467 仍紧贴硬字幕上方
+    with monkeypatch.context() as mp:
+        mp.setattr(fonts, "find", lambda *a, **k: None)
+        fonts.metrics.cache_clear()
+        try:
+            m = fonts.metrics("Microsoft YaHei")
+            assert not m.found and m.cmap is None
+            assert 0.65 <= m.em_scale <= 0.85
+            assert 160 <= m.width("铺上草席", 60) <= 200
+            _, _, _, placed = ass.place(items_467, prof, cfg.render.styles, 16 / 9, hboxes)
+            assert placed[0]["y"] >= 880
+        finally:
+            fonts.metrics.cache_clear()
+
+    # 2) 请求字体未安装但系统有 CJK 回退字体时：found 为 False，但实际按回退字体度量且不虚胖
+    m_missing = fonts.metrics("NonExistentFont_CrossPlatform_Test")
+    assert not m_missing.found
+    if any(fonts.find(fb) for fb in fonts._FALLBACK_FONTS):
+        assert m_missing.cmap is not None
+    assert 0.60 <= m_missing.em_scale <= 0.85
+    assert 150 <= m_missing.width("铺上草席", 60) <= 205
+    fonts.metrics.cache_clear()
