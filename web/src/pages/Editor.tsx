@@ -36,6 +36,35 @@ const ALIGN_PRESETS: [number, string, string][] = [
   [2, "↓ 中下", "画面底部正中"],
   [3, "↘ 右下", "画面右下角"],
 ];
+const MINI_DOCK: [number, string, string][] = [
+  [7, "↖", "画面左上角"], [8, "↑", "画面顶部正中"], [9, "↗", "画面右上角"],
+  [4, "←", "画面左侧居中"], [5, "·", "画面正中央"], [6, "→", "画面右侧居中"],
+  [1, "↙", "画面左下角"], [2, "↓", "画面底部正中"], [3, "↘", "画面右下角"],
+];
+
+type InspectorPanels = { styleOv: boolean; ruby: boolean; sources: boolean };
+const PANELS_KEY = "nyasub.edPanels";
+function loadPanels(): InspectorPanels {
+  try {
+    const p = JSON.parse(localStorage.getItem(PANELS_KEY) ?? "{}");
+    return { styleOv: !!p.styleOv, ruby: !!p.ruby, sources: !!p.sources };
+  } catch {
+    return { styleOv: false, ruby: false, sources: false };
+  }
+}
+
+/** 判断当前聚焦元素是否为真正需要输入文字/空格的编辑框（排除 checkbox/radio/range/color/select/button 及时间码框 .tm） */
+export function isRealTextInput(el: Element | null): boolean {
+  if (!el) return false;
+  if (el.tagName === "TEXTAREA" || (el as HTMLElement).isContentEditable) return true;
+  if (el.tagName === "INPUT") {
+    const inp = el as HTMLInputElement;
+    if (inp.classList.contains("tm")) return false;
+    const t = (inp.type || "text").toLowerCase();
+    return ["text", "search", "number", "password", "url", "email", "tel"].includes(t);
+  }
+  return false;
+}
 
 // 审校页布局：视频占多少（视频和字幕列表分剩下的高度，扣掉播放控制条、时间轴之后）、要不要显示参考轨，记在本机。
 // 按剩下的高度分而不是按窗口高度：1080p 的窗口扣掉页头、时间轴只剩一半，按窗口算列表就只剩一两行
@@ -122,6 +151,7 @@ function TimeInput({ value, onCommit, now }: { value: number; onCommit: (v: numb
       caret(e.key === "Backspace" ? p : p + 1);
       return;
     }
+    if (e.code === "Space") return;  // 空格交给审校页全局播放/暂停处理
     if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) e.preventDefault();  // 其它字符不让输入
   };
   return (
@@ -165,6 +195,22 @@ export function EditorPage() {
   const [shiftScope, setShiftScope] = useState<"subs_unmodified" | "selected">("subs_unmodified");
   const [shifting, setShifting] = useState(false);
   const [pps, setPps] = useState(26);
+  const [panels, setPanels] = useState<InspectorPanels>(loadPanels);
+  const togglePanel = useCallback((k: keyof InspectorPanels) => {
+    setPanels((prev) => {
+      const next = { ...prev, [k]: !prev[k] };
+      try { localStorage.setItem(PANELS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  }, []);
+  const [hkOpen, setHkOpen] = useState(false);
+  const hkRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!hkOpen) return;
+    const close = (e: MouseEvent) => { if (hkRef.current && !hkRef.current.contains(e.target as Node)) setHkOpen(false); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [hkOpen]);
   const onTime = useCallback((t: number) => setTime(t), []);
 
   useEffect(() => { if (profile) localStorage.setItem("nyasub.edProfile", profile); }, [profile]);
@@ -413,8 +459,8 @@ export function EditorPage() {
   }, []);
   useEffect(() => {
     if (!follow) return;
-    const el = document.activeElement as HTMLInputElement | null;
-    if (el?.tagName === "TEXTAREA" || (el?.tagName === "INPUT" && el.type !== "checkbox")) return;
+    const el = document.activeElement as HTMLElement | null;
+    if (isRealTextInput(el) || el?.classList?.contains("tm")) return;
     // 播放头还在选中那条的时间里就不换：重叠的几条里点了短的那条，不被抢回到同时在播的长的那条
     // （选中的那条不在当前筛选里、或者跳过去落点早了一点点，以前都会被换掉）
     const cur = sel ? cues.find((c) => c.id === sel) : null;
@@ -452,41 +498,57 @@ export function EditorPage() {
       if (document.querySelector(".modal")) return;
       if (e.defaultPrevented) return;  // 画面上点选了一条字幕时，方向键是微调位置
       const mod = e.ctrlKey || e.metaKey;
-      // Alt/Option + 空格：即使光标在输入框里也能播放/暂停
+      const active = document.activeElement as HTMLElement | null;
+      const inText = isRealTextInput(active);
+      const inTime = !!active?.classList?.contains("tm");
+
+      // Alt/Option + 空格：即使光标在文字编辑框里也能播放/暂停
       if (e.code === "Space" && e.altKey && !mod && !e.shiftKey) {
         e.preventDefault();
         player.current?.toggle();
         return;
       }
-      if ((e.target as HTMLElement)?.closest?.("input,textarea,select")) {
+      // 空格播放/暂停：只要不在真正的文字输入框里（即使焦点留在 checkbox/select/range/button/summary 或时间码框上），一律优先播停视频并防误触控件
+      if (e.code === "Space" && !mod && !e.altKey && !inText) {
+        e.preventDefault();
+        if (active && active !== document.body) active.blur?.();
+        player.current?.toggle();
+        return;
+      }
+      if (inText || inTime) {
         // Esc（非输入法选词中）：退出输入框焦点，方便立刻用空格/方向键等快捷键
         if (e.key === "Escape" && !e.isComposing) {
           e.preventDefault();
-          (e.target as HTMLElement).blur();
+          active?.blur?.();
         }
         return;
       }
-      if (e.code === "Space" && !mod && !e.altKey) { e.preventDefault(); player.current?.toggle(); }
-      // ↑↓ 上下条（不滚列表），←→ 后退 / 前进 2 秒（Shift 10 秒）
-      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !mod && !e.altKey) { e.preventDefault(); step(e.key === "ArrowUp" ? -1 : 1); }
+      const blurControl = () => { if (active && active !== document.body) active.blur?.(); };
+      // ↑↓ 上下条（不滚列表、不误改已失焦/残留焦点的 select 或 slider），←→ 后退 / 前进 2 秒（Shift 10 秒）
+      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !mod && !e.altKey) {
+        e.preventDefault();
+        blurControl();
+        step(e.key === "ArrowUp" ? -1 : 1);
+      }
       if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !mod && !e.altKey) {
         e.preventDefault();
+        blurControl();
         const curT = player.current?.currentTime() ?? timeRef.current;
         const to = curT + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 2);
         player.current?.seek(Math.max(0, duration ? Math.min(duration, to) : to));
       }
-      if ((e.key === "m" || e.key === "M") && !mod && !e.altKey) toggleFlag();
-      if (e.key === "[") shiftRate(-1);
-      if (e.key === "]") shiftRate(1);
+      if ((e.key === "m" || e.key === "M") && !mod && !e.altKey) { blurControl(); toggleFlag(); }
+      if (e.key === "[") { blurControl(); shiftRate(-1); }
+      if (e.key === "]") { blurControl(); shiftRate(1); }
       // Delete 或 Cmd/Ctrl+Backspace 删除选中的字幕（避免误触单键 Backspace）
-      if (((e.key === "Delete" && !mod) || (e.key === "Backspace" && mod)) && !e.altKey && !e.shiftKey) { e.preventDefault(); deleteSel(); }
-      if (e.key === "j" || e.key === "J") step(-1);
-      if (e.key === "k" || e.key === "K") step(1);
+      if (((e.key === "Delete" && !mod) || (e.key === "Backspace" && mod)) && !e.altKey && !e.shiftKey) { e.preventDefault(); blurControl(); deleteSel(); }
+      if ((e.key === "j" || e.key === "J") && !mod && !e.altKey) { blurControl(); step(-1); }
+      if ((e.key === "k" || e.key === "K") && !mod && !e.altKey) { blurControl(); step(1); }
       if (mod && !e.altKey && (e.key === "z" || e.key === "Z") && !e.shiftKey) { e.preventDefault(); undo(); }
       if (mod && !e.altKey && (e.key === "y" || e.key === "Y" || ((e.key === "z" || e.key === "Z") && e.shiftKey))) { e.preventDefault(); redo(); }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [step, undo, redo, shiftRate, toggleFlag, deleteSel, duration]);
 
   const setOcrAvoid = useCallback((oid: string, avoid: boolean | null) => {
@@ -508,32 +570,36 @@ export function EditorPage() {
 
   return (
     <div className="editor" ref={edRef} style={{ "--pvh": `${room > 0 ? videoHeight(room, layout.vs) : 300}px` } as React.CSSProperties}>
-      <div className="player">
+      <div className="player" onMouseDownCapture={(e) => {
+        if ((e.target as HTMLElement)?.closest?.("input,select,textarea,button")) return;
+        const ae = document.activeElement as HTMLElement | null;
+        if (ae && ae !== document.body) ae.blur?.();
+      }}>
         <Player ref={player} preview={preview} boxes={showBoxes ? d.ocr : undefined} onTime={onTime} rate={rate} onPlaying={setPlaying}
                 onMoveSub={(cid, pos) => { setSel(cid); edit(() => api.editCue(s.pid!, cid, { pos }), "位置已保存（右栏可以恢复自动）"); }}
                 onPickSub={setSel} onOcrAvoid={setOcrAvoid} />
         <div className="pctl">
-          <button className="iconbtn" title="上一条（↑ 或 J）" onClick={() => step(-1)}>⏮</button>
-          <button className="iconbtn big" title={playing ? "暂停（空格）" : "播放（空格）"} onClick={() => player.current?.toggle()}>{playing ? "❚❚" : "▶"}</button>
-          <button className="iconbtn" title="下一条（↓ 或 K）" onClick={() => step(1)}>⏭</button>
+          <button type="button" className="iconbtn" title="上一条（↑ 或 J）" onClick={(e) => { e.currentTarget.blur(); step(-1); }}>⏮</button>
+          <button type="button" className="iconbtn big" title={playing ? "暂停（空格）" : "播放（空格）"} onClick={(e) => { e.currentTarget.blur(); player.current?.toggle(); }}>{playing ? "❚❚" : "▶"}</button>
+          <button type="button" className="iconbtn" title="下一条（↓ 或 K）" onClick={(e) => { e.currentTarget.blur(); step(1); }}>⏭</button>
           <TimeJump time={time} duration={duration} onSeek={(t) => player.current?.seek(t)} hotkey />
           <select className="inp" style={{ width: "auto" }} value={rate} title="播放速度（[ 慢一档，] 快一档）。声音音调不变"
-                  onChange={(e) => setRate(Number(e.target.value))}>
+                  onChange={(e) => { setRate(Number(e.target.value)); e.currentTarget.blur(); }}>
             {RATES.map((r) => <option key={r} value={r}>{r}×</option>)}
           </select>
-          <label className="row dim"><input type="checkbox" checked={showBoxes} onChange={(e) => setShowBoxes(e.target.checked)} />识别框</label>
+          <label className="row dim"><input type="checkbox" checked={showBoxes} onChange={(e) => { setShowBoxes(e.target.checked); e.currentTarget.blur(); }} />识别框</label>
           <label className="row dim" title="播到哪条字幕就选中哪条，↑↓ 从正在播的这条接着走（在右栏打字时不换）">
-            <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />选中跟随播放
+            <input type="checkbox" checked={follow} onChange={(e) => { setFollow(e.target.checked); e.currentTarget.blur(); }} />选中跟随播放
           </label>
           <label className="row dim" title="连续播过一条字幕、又往后播了这么多秒，没按 M 标记的，自动标成已审（暂停时一起保存，Ctrl+Z 可撤销）">
-            <input type="checkbox" checked={auto.on} onChange={(e) => setAuto({ ...auto, on: e.target.checked })} />看过自动审
-            <select className="inp" style={{ width: "auto" }} value={auto.sec} disabled={!auto.on} onChange={(e) => setAuto({ ...auto, sec: Number(e.target.value) })}>
+            <input type="checkbox" checked={auto.on} onChange={(e) => { setAuto({ ...auto, on: e.target.checked }); e.currentTarget.blur(); }} />看过自动审
+            <select className="inp" style={{ width: "auto" }} value={auto.sec} disabled={!auto.on} onChange={(e) => { setAuto({ ...auto, sec: Number(e.target.value) }); e.currentTarget.blur(); }}>
               {[1, 2, 3, 5, 8].map((n) => <option key={n} value={n}>{n} 秒后</option>)}
             </select>
           </label>
           <span className="sp" />
           预览方案
-          <select className="inp" style={{ width: "auto" }} value={preview?.profile ?? ""} onChange={(e) => setProfile(e.target.value)}>
+          <select className="inp" style={{ width: "auto" }} value={preview?.profile ?? ""} onChange={(e) => { setProfile(e.target.value); e.currentTarget.blur(); }}>
             {(preview?.profiles ?? []).map((p) => <option key={p}>{p}</option>)}
           </select>
         </div>
@@ -608,6 +674,8 @@ export function EditorPage() {
       <div className="splitter" title="上下拖动：调整视频和字幕列表的大小" onMouseDown={(e) => {
         // 往下拖 = 视频变大
         e.preventDefault();
+        const ae = document.activeElement as HTMLElement | null;
+        if (ae && ae !== document.body) ae.blur?.();
         if (room <= 0) return;
         const y0 = e.clientY, h0 = videoHeight(room, layout.vs);
         const move = (ev: MouseEvent) => setLayout((l) => ({ ...l, vs: Math.min(0.9, Math.max(0.1, Math.round((h0 + ev.clientY - y0) / room * 100) / 100)) }));
@@ -616,9 +684,15 @@ export function EditorPage() {
         window.addEventListener("mouseup", up);
         document.body.classList.add("rowresize");
       }}>
+        <div className="tl-zoom" onMouseDown={(e) => e.stopPropagation()}>
+          <span className="dim">时间轴缩放</span>
+          <input type="range" min={4} max={80} value={pps}
+                 onChange={(e) => setPps(Number(e.target.value))}
+                 onMouseUp={(e) => e.currentTarget.blur()} />
+        </div>
         <span className="grip" />
         <div className="seg" onMouseDown={(e) => e.stopPropagation()}>
-          {LAYOUTS.map(([l, v, tip]) => <button key={l} title={tip} className={layout.vs === v ? "on" : ""} onClick={() => setLayout((l) => ({ ...l, vs: v }))}>{l}</button>)}
+          {LAYOUTS.map(([l, v, tip]) => <button type="button" key={l} title={tip} className={layout.vs === v ? "on" : ""} onClick={(e) => { e.currentTarget.blur(); setLayout((lo) => ({ ...lo, vs: v })); }}>{l}</button>)}
         </div>
       </div>
       <div className="cuelist">
@@ -647,20 +721,33 @@ export function EditorPage() {
         <div className="hd">
           <b>字幕</b>
           <div className="seg">{FILTERS.map(([f, l]) =>
-            <button key={f} className={filter === f ? "on" : ""} onClick={() => setFilter(f)}>{l} {counts[f]}</button>)}</div>
+            <button type="button" key={f} className={filter === f ? "on" : ""} onClick={(e) => { e.currentTarget.blur(); setFilter(f); }}>{l} {counts[f]}</button>)}</div>
           <span className="sp" />
-          <span className="dim">缩放</span>
-          <input type="range" min={4} max={80} value={pps} onChange={(e) => setPps(Number(e.target.value))} style={{ maxWidth: 120 }} />
-          <button className="btn sm" title="在播放头处插入一条 2 秒的空字幕" onClick={insertAt}>＋ 插入</button>
-          <button className="btn sm" title="批量前移或后移广播/内封字幕时间（自动跳过已手动调过时间的条目，Ctrl+Z 可一步撤销）"
-                  onClick={() => { setShiftScope(multiSel.length > 1 ? "selected" : "subs_unmodified"); setShiftOpen(true); }}>⏱ 平移时间</button>
-          <button className="btn sm" disabled={unifying} onClick={runUnify}
+          <button type="button" className="btn sm" title="在播放头处插入一条 2 秒的空字幕" onClick={(e) => { e.currentTarget.blur(); insertAt(); }}>＋ 插入</button>
+          <button type="button" className="btn sm" title="批量前移或后移广播/内封字幕时间（自动跳过已手动调过时间的条目，Ctrl+Z 可一步撤销）"
+                  onClick={(e) => { e.currentTarget.blur(); setShiftScope(multiSel.length > 1 ? "selected" : "subs_unmodified"); setShiftOpen(true); }}>⏱ 平移时间</button>
+          <button type="button" className="btn sm" disabled={unifying} onClick={(e) => { e.currentTarget.blur(); void runUnify(); }}
                   title="找出原文相同 / 相近、译法不一样的字幕（同一个标题、前后呼应的同一句话），请大模型看前后文逐组判断：是同一回事的统一译法、标成待审校；场景不同的不动。手动改过译文的不动，Ctrl+Z 可整批撤销">
             {unifying ? "统一中…" : "⇄ 统一译法"}</button>
-          <button className="btn sm" title="撤销（Ctrl+Z）" disabled={!d.history?.undo} onClick={undo}>↶ 撤销</button>
-          <button className="btn sm" title="重做（Ctrl+Y）" disabled={!d.history?.redo} onClick={redo}>↷ 重做</button>
+          <button type="button" className="btn sm" title="撤销（Ctrl+Z）" disabled={!d.history?.undo} onClick={(e) => { e.currentTarget.blur(); undo(); }}>↶</button>
+          <button type="button" className="btn sm" title="重做（Ctrl+Y）" disabled={!d.history?.redo} onClick={(e) => { e.currentTarget.blur(); redo(); }}>↷</button>
           {addingCount > 0 && <span className="chip acc">⏳ 新建翻译中 ({addingCount})…</span>}
-          <span className="dim">↑↓ / J K 上下条 · Shift/Ctrl 多选 · 空格(框内 Alt+空格)播放 · M 标记 · Delete/⌘⌫ 删除 · Esc 失焦</span>
+          <div className="hk-wrap" ref={hkRef}>
+            <button type="button" className="btn sm ghost" title="查看审校快捷键" onClick={(e) => { e.currentTarget.blur(); setHkOpen((v) => !v); }}>⌨ 快捷键</button>
+            {hkOpen && (
+              <div className="menu hk-menu">
+                <div style={{ fontWeight: 600, marginBottom: 6 }}>审校快捷键</div>
+                <div className="hk-row"><span>播放 / 暂停</span><code>空格（打字框内 Alt+空格）</code></div>
+                <div className="hk-row"><span>上一条 / 下一条</span><code>↑ ↓ / J K</code></div>
+                <div className="hk-row"><span>快退 / 快进 2s (Shift 10s)</span><code>← →</code></div>
+                <div className="hk-row"><span>倍速慢一档 / 快一档</span><code>[  ]</code></div>
+                <div className="hk-row"><span>标记 / 取消标记待查</span><code>M</code></div>
+                <div className="hk-row"><span>区间多选 / 逐条多选</span><code>Shift / Ctrl + 点击</code></div>
+                <div className="hk-row"><span>删除选中字幕</span><code>Delete / Ctrl+Backspace</code></div>
+                <div className="hk-row"><span>退出打字框焦点</span><code>Esc / 点画面或时间轴</code></div>
+              </div>
+            )}
+          </div>
         </div>
         {multiSel.length > 1 && (
           <>
@@ -751,7 +838,10 @@ export function EditorPage() {
             )}
           </>
         )}
-        <div className="bd">
+        <div className="bd" onMouseDownCapture={() => {
+          const ae = document.activeElement as HTMLElement | null;
+          if (ae && ae !== document.body) ae.blur?.();
+        }}>
           <table className="tb"><thead><tr><th /><th>#</th><th>时间</th><th>类型</th><th>来源</th><th>原文</th><th>译文</th><th>问题</th></tr></thead>
             <tbody>
               {(() => {
@@ -849,6 +939,7 @@ export function EditorPage() {
       })()}
       {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout])} cue={selected} index={cues.indexOf(selected)} onStep={step}
                                time={time} prev={cues[cues.indexOf(selected) - 1]} next={cues[cues.indexOf(selected) + 1]} target={target} onHint={setHint}
+                               panels={panels} onTogglePanel={togglePanel}
                                alts={altsMap[selected.id] ?? null}
                                heard={heardMap[selected.id] ?? null}
                                onClearAlts={() => setAltsMap((m) => { const n = { ...m }; delete n[selected.id]; return n; })}
@@ -885,9 +976,10 @@ type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: 
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
-function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown }: {
+function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panels, onTogglePanel, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown }: {
   cue: Cue; index: number; onStep: (d: number) => void; time: number; prev?: Cue; next?: Cue; target: string;
   onHint: (id: string | null) => void;
+  panels: InspectorPanels; onTogglePanel: (k: keyof InspectorPanels) => void;
   alts: { orig: string; tr: string }[] | "loading" | null;
   heard: { orig: string; tr: string; reason: string; lang: string } | "loading" | null;
   onClearAlts: () => void; onClearHeard: () => void;
@@ -989,164 +1081,352 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
     catch (e) { s.setError((e as Error).message); }
   };
 
+  const isInfo = ["info", "name", "title"].includes(cue.type);
+  const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
+  const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
+  const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
+  const layouts = (s.config?.effective?.render?.layouts ?? {}) as Record<string, unknown>;
+  const layoutNames = Object.keys(layouts);
+  const profs = (s.config?.effective?.render?.profiles ?? []) as Profile[];
+  const activeProf = profs.find((p) => p.enabled && p.format === "ass") ?? profs[0];
+  const mappedLayout = activeProf?.type_layouts?.[cue.type];
+  const autoLayoutLbl = mappedLayout === "off" ? "不输出" : (mappedLayout || activeProf?.default_layout || "bilingual");
+  const guessCount = words.filter((w) => w.guess && w.segs.some((sg) => sg.length > 1)).length;
+
   return (
-    <>
-      <div className="isec">
-        <div className="row" style={{ marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>#{index + 1}</h3><span className={`dot ${cue.review}`} /><span className="dim">{REVIEW_LBL[cue.review]}</span>
-          <span className="sp" /><button className="btn sm" onClick={() => onStep(-1)}>↑</button><button className="btn sm" onClick={() => onStep(1)}>↓</button>
+    <div className="insp-shell">
+      {/* 固定顶栏：序号、状态/问题角标、已审/标记、上下切条 */}
+      <div className="insp-head">
+        <h3 style={{ margin: 0 }}>#{index + 1}</h3>
+        <span className={`dot ${cue.review}`} />
+        <span className="dim" style={{ fontSize: 12 }}>{REVIEW_LBL[cue.review]}</span>
+        {cue.flags.map((f) => <span key={f} className="chip mini warn">{FLAG_LBL[f] ?? f}</span>)}
+        <span className="sp" />
+        <button type="button" className={`btn sm${cue.review === "ok" ? " okb" : " pri"}`} disabled={busy}
+                title={cue.review === "ok" ? "已审（点击改回待审校）" : "标记为已审"}
+                onClick={(e) => { e.currentTarget.blur(); patch({ review: cue.review === "ok" ? "todo" : "ok" }, cue.review === "ok" ? "已改回待审校" : "已标记为已审"); }}>
+          {cue.review === "ok" ? "✓ 已审" : "✓ 标已审"}
+        </button>
+        <button type="button" className={`btn sm${cue.review === "flag" ? " warn" : ""}`} disabled={busy}
+                title="有问题、回头再看：在「已标记」里能找到（播放时按 M）"
+                onClick={(e) => { e.currentTarget.blur(); patch({ review: cue.review === "flag" ? "todo" : "flag" }, cue.review === "flag" ? "已取消标记" : "已标记，回头在「已标记」里找"); }}>
+          ⚑ {cue.review === "flag" ? "已标" : "标记"}
+        </button>
+        <div className="seg">
+          <button type="button" title="上一条（↑ 或 J）" onClick={(e) => { e.currentTarget.blur(); onStep(-1); }}>↑</button>
+          <button type="button" title="下一条（↓ 或 K）" onClick={(e) => { e.currentTarget.blur(); onStep(1); }}>↓</button>
         </div>
-        <div className="kv" style={{ gridTemplateColumns: "56px 1fr" }}>
-          <span className="lbl">时间</span>
-          <span className="dim">{fmt(cue.start)} → {fmt(cue.end)} · {(cue.end - cue.start).toFixed(1)}s{multi ? ` · 分 ${segs.length} 段显示` : ""}</span>
-          <span className="lbl">类型</span>
-          <select className="inp" value={cue.type} onChange={(e) => patch({ type: e.target.value })}>
-            {Object.entries(TYPE_LBL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-          </select>
-          {(() => {
-            const layouts = (s.config?.effective?.render?.layouts ?? {}) as Record<string, unknown>;
-            const layoutNames = Object.keys(layouts);
-            const profs = (s.config?.effective?.render?.profiles ?? []) as Profile[];
-            const activeProf = profs.find((p) => p.enabled && p.format === "ass") ?? profs[0];
-            const mapped = activeProf?.type_layouts?.[cue.type];
-            const autoLbl = mapped === "off" ? "不输出" : (mapped || activeProf?.default_layout || "bilingual");
-            return (<>
+      </div>
+
+      {/* 中间滚动区 */}
+      <div className="insp-body">
+        {/* 1. 核心文本与时间区（打开即见，抬手即改） */}
+        <div className="isec">
+          {multi ? (
+            <>
+              <div className="row" style={{ marginBottom: 6 }}>
+                <b style={{ fontSize: 12.5 }}>分 {segs.length} 段依次显示</b>
+                <span className="dim" style={{ fontSize: 12 }}>{(cue.end - cue.start).toFixed(1)}s</span>
+                <span className="sp" />
+                <button type="button" className="btn sm" disabled={busy || !canCut}
+                        title={canCut ? `在 ${fmt(time)} 处把第 ${curSeg + 1} 段分成两段` : "把播放头移到某一段中间"}
+                        onClick={(e) => { e.currentTarget.blur(); onPieces({ action: "cut", t: time }); }}>✂ 分段</button>
+                <button type="button" className="btn sm" disabled={busy} title="每段拆成一条单独的字幕"
+                        onClick={(e) => { e.currentTarget.blur(); onPieces({ action: "split", at: "all" }); }}>全拆开</button>
+              </div>
+              {segs.map(([a, b], i) => (
+                <div key={i}>
+                  {i > 0 && (
+                    <div className="piece-gap">
+                      <button type="button" className="btn sm" disabled={busy} title={`从 ${fmt(a)} 处拆成两条单独的字幕`} onClick={(e) => { e.currentTarget.blur(); onPieces({ action: "split", at: i }); }}>✂ 拆成两条</button>
+                      <button type="button" className="btn sm" disabled={busy} title={`第 ${i} 段和第 ${i + 1} 段合成一段（一屏）`} onClick={(e) => { e.currentTarget.blur(); onPieces({ action: "join", at: i }); }}>⤒ 合并上段</button>
+                    </div>
+                  )}
+                  <div className={`piece-card ${i === curSeg ? "cur" : ""}`}>
+                    <div className="row piece-time">
+                      <b>第 {i + 1} 段</b>
+                      <TimeInput value={a} now={time} onCommit={(v) => saveTime(i, 0, v)} />→
+                      <TimeInput value={b} now={time} onCommit={(v) => saveTime(i, 1, v)} />
+                      <span className="dim">{(b - a).toFixed(1)}s</span>
+                      <span className="sp" />
+                      <button type="button" className="iconbtn" disabled={busy || i === 0} title="和上一段交换内容"
+                              onClick={(e) => { e.currentTarget.blur(); onPieces({ action: "swap", seg: i, with: i - 1 }); }}>↑</button>
+                      <button type="button" className="iconbtn" disabled={busy || i === segs.length - 1} title="和下一段交换内容"
+                              onClick={(e) => { e.currentTarget.blur(); onPieces({ action: "swap", seg: i, with: i + 1 }); }}>↓</button>
+                    </div>
+                    {(() => {
+                      const ty = cue.parts_type?.[i] ?? "";
+                      const sh = cue.parts_show?.[i] ?? "";
+                      const pl = cue.parts_layout?.[i] ?? "";
+                      const autoOn = cue.show_orig ? (cue.show_orig === "on" ? "显示" : "不显示")
+                        : (cue.parts_onscreen?.[i] ? onscreenLbl("") : "显示");
+                      return (
+                        <div className="row wrap piece-opts">
+                          <span className="lbl">类型</span>
+                          <select className="inp" value={ty} onChange={(e) => { onPieces({ action: "type", seg: i, type: e.target.value || null }); e.currentTarget.blur(); }}>
+                            <option value="">跟随整条（{TYPE_LBL[cue.type] ?? cue.type}）</option>
+                            {["dialogue", "monologue", "narration", "song", "sfx"].map((k) => <option key={k} value={k}>{TYPE_LBL[k]}</option>)}
+                            <option value="info">说明（拆成单独一条）</option>
+                          </select>
+                          <span className="lbl">版式</span>
+                          <select className="inp" value={pl} onChange={(e) => { onPieces({ action: "layout", seg: i, layout: e.target.value || null }); e.currentTarget.blur(); }}>
+                            <option value="">跟随整条{cue.layout ? `（${cue.layout}）` : ""}</option>
+                            {pl && !layoutNames.includes(pl) && <option value={pl}>{pl}（已删除）</option>}
+                            {layoutNames.map((n) => <option key={n} value={n}>{n}</option>)}
+                          </select>
+                          <span className="lbl">原文</span>
+                          <select className="inp" value={sh} onChange={(e) => { onPieces({ action: "show", seg: i, show: (e.target.value || null) as "on" | "off" | null }); e.currentTarget.blur(); }}>
+                            <option value="">跟随整条（{autoOn}）</option>
+                            <option value="on">显示</option>
+                            <option value="off">不显示</option>
+                          </select>
+                        </div>
+                      );
+                    })()}
+                    <label className="lbl">原文</label>
+                    <textarea className="inp ja" rows={2} value={texts.orig[i]} onChange={(e) => setPiece("orig", i, e.target.value)} onBlur={() => saveText("orig")} />
+                    {d.targets.map((t) => (
+                      <div key={t}>
+                        <label className="lbl">{langName(t, s.langs)}</label>
+                        <textarea className="inp" rows={2} style={{ fontSize: 14.5 }} value={texts[t][i]} onChange={(e) => setPiece(t, i, e.target.value)} onBlur={() => saveText(t)} />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </>
+          ) : (
+            <div className="col" style={{ gap: 6 }}>
+              <div className="row piece-time">
+                <TimeInput value={segs[0][0]} now={time} onCommit={(v) => saveTime(0, 0, v)} />
+                <span className="dim">→</span>
+                <TimeInput value={segs[0][1]} now={time} onCommit={(v) => saveTime(0, 1, v)} />
+                <span className="dim">{(segs[0][1] - segs[0][0]).toFixed(1)}s</span>
+                <span className="sp" />
+                <button type="button" className="btn sm" disabled={busy || !canCut}
+                        title={canCut ? `在 ${fmt(time)} 处把这条字幕分成两段依次显示` : "把播放头移到这条字幕中间可分段"}
+                        onClick={(e) => { e.currentTarget.blur(); onPieces({ action: "cut", t: time }); }}>✂ 分段</button>
+              </div>
+              <div>
+                <div className="row" style={{ marginBottom: 2 }}>
+                  <label className="lbl">原文</label>
+                </div>
+                <textarea className="inp ja" rows={2} value={texts.orig[0]} onChange={(e) => setPiece("orig", 0, e.target.value)} onBlur={() => saveText("orig")} />
+              </div>
+              {d.targets.map((t) => (
+                <div key={t}>
+                  <div className="row" style={{ marginBottom: 2 }}>
+                    <label className="lbl">{langName(t, s.langs)}</label>
+                  </div>
+                  <textarea className="inp" rows={2} style={{ fontSize: 14.5 }} value={texts[t][0]} onChange={(e) => setPiece(t, 0, e.target.value)} onBlur={() => saveText(t)} />
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="row" style={{ marginTop: 8, gap: 6 }}>
+            <button type="button" className="btn sm" disabled={busy || aiBusy} onClick={(e) => { e.currentTarget.blur(); retranslate(); }}
+                    title={multi ? "整句一起重译，候选会按同样的段数分好" : "重新翻译这一句"}>
+              {alts === "loading" ? "⏳ 重译中…" : "↻ 重译"}
+            </button>
+            <button type="button" className="btn sm" disabled={busy || aiBusy} onClick={(e) => { e.currentTarget.blur(); relisten(); }}
+                    title="截取这句前后 3 秒原声 + 画面帧 + 本集术语表，请大模型重新精听并给出原文和译文建议">
+              {heard === "loading" ? "⏳ 精听中…" : "🎧 精听"}
+            </button>
+            <input className="inp" style={{ flex: 1 }} placeholder="附加要求（如：更口语化）" value={instr} onChange={(e) => setInstr(e.target.value)} />
+          </div>
+          {heard && (
+            <div className="alts">
+              {heard === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在截取原声和画面精听（可在右下角查看实时阶段或取消）…</div> : (
+                <button type="button" onClick={() => {
+                  const body: Record<string, unknown> = { orig: heard.orig, parts: null };
+                  if (heard.tr) body.tr = { [heard.lang || d.targets[0]]: heard.tr };
+                  patch(body, "已按精听结果更新原文与译文（Ctrl+Z 可撤销）");
+                  onClearHeard();
+                }}>
+                  <div className="dim" style={{ fontSize: 11 }}>精听建议{heard.reason ? ` · ${heard.reason}` : ""}（点此采纳）</div>
+                  <div className="piece ja">{heard.orig}</div>
+                  {heard.tr && <div className="piece">{heard.tr}</div>}
+                </button>
+              )}
+            </div>
+          )}
+          {alts && (
+            <div className="alts">
+              {alts === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在请求大模型生成译文候选（可在右下角查看实时阶段或取消）…</div> : alts.map((alt) => {
+                const resplit = alt.orig !== cue.orig.text;
+                const op = splitBars(alt.orig), tp = splitBars(alt.tr);
+                return (
+                  <button type="button" key={alt.orig + alt.tr} onClick={() => {
+                    patch({ tr: { [d.targets[0]]: alt.tr }, ...(resplit ? { orig: alt.orig, parts: null } : {}) }, resplit ? "已替换译文并重新分段" : "已替换译文");
+                    onClearAlts();
+                  }}>
+                    <div className="dim" style={{ fontSize: 11 }}>{tp.length > 1 ? `分 ${tp.length} 段` : "不分段"}{resplit ? " · 分段有调整" : ""}</div>
+                    {tp.map((p, i) => <div key={i} className="piece">{p}{resplit && op[i] && <div className="dim ja" style={{ fontSize: 11 }}>{op[i]}</div>}</div>)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 2. 紧凑直出高频属性区（类型、版式、原文显示、排布、迷你九宫格、对齐、跟随全部免展开直点） */}
+        <div className="isec insp-props">
+          {/* 第 1 行：类型 + 版式 双列 */}
+          <div className="prop-grid2">
+            <div className="prop-cell">
+              <span className="lbl">类型</span>
+              <select className="inp" value={cue.type} onChange={(e) => { patch({ type: e.target.value }); e.currentTarget.blur(); }}>
+                {Object.entries(TYPE_LBL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+            </div>
+            <div className="prop-cell">
               <span className="lbl">版式</span>
-              <select className="inp" value={cue.layout ?? ""} title="决定这条字幕的图层顺序、样式、画面位置与对齐（在「输出 › 版式」里自定义；仅对开启“响应单条版式”的字幕文件生效）"
-                      onChange={(e) => patch({ layout: e.target.value || null }, e.target.value ? `已设为版式「${e.target.value}」` : "已恢复按类型自动匹配版式")}>
-                <option value="">自动（按类型：{autoLbl}）</option>
+              <select className="inp" value={cue.layout ?? ""}
+                      title="决定这条字幕的图层顺序、样式、画面位置与对齐（在「输出 › 版式」里自定义）"
+                      onChange={(e) => { patch({ layout: e.target.value || null }, e.target.value ? `已设为版式「${e.target.value}」` : "已恢复按类型自动匹配版式"); e.currentTarget.blur(); }}>
+                <option value="">自动 ({autoLayoutLbl})</option>
                 {cue.layout && !layouts[cue.layout] && <option value={cue.layout}>{cue.layout}（已删除）</option>}
                 {layoutNames.map((n) => <option key={n} value={n}>{n}</option>)}
               </select>
-            </>);
-          })()}
-          <span className="lbl">画面位置</span>
-          <div>
-            <div className="aligngrid">
-              {ALIGN_PRESETS.map(([an, short, tip]) => (
-                <button key={an} className={`btn sm${!cue.pos && cue.align === an ? " pri" : ""}`} title={tip}
-                        onClick={() => patch({ align: an, pos: null }, `已放到${tip}`)}>{short}</button>
-              ))}
-            </div>
-            <div className="row" style={{ marginTop: 4 }}>
-              {cue.pos ? (
-                <>
-                  <span className="dim" style={{ fontSize: 11.5 }}>已手动拖动定位</span>
-                  <span className="sp" />
-                  <button className="btn sm" onClick={() => patch({ pos: null, align: null }, "已恢复自动位置")}>恢复自动</button>
-                </>
-              ) : cue.align ? (
-                <>
-                  <span className="dim" style={{ fontSize: 11.5 }}>也可直接在视频上拖动微调</span>
-                  <span className="sp" />
-                  <button className="btn sm" onClick={() => patch({ align: null, pos: null }, "已恢复自动位置")}>恢复自动</button>
-                </>
-              ) : (
-                <span className="dim" style={{ fontSize: 11.5 }}>自动（点九宫格停靠，或在视频上拖动）</span>
-              )}
             </div>
           </div>
-          {(() => {
-            const isInfo = ["info", "name", "title"].includes(cue.type);
-            const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
-            const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
-            const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
-            const cur = cue.text_align ?? "auto";
-            const opts: [string, string][] = isVert
-              ? [["auto", "默认"], ["start", "顶对齐"], ["center", "居中"], ["end", "底对齐"]]
-              : [["auto", "默认"], ["start", "左对齐"], ["center", "居中"], ["end", "右对齐"]];
-            return (<>
-              <span className="lbl">对齐方式</span>
-              <div className="seg" title={isVert ? "竖排多列的列内垂直对齐（不影响画面位置）" : "横排多行的文字对齐（不影响画面位置）"}>
-                {opts.map(([v, lbl]) => (
-                  <button key={v} className={cur === v ? "on" : ""}
-                          onClick={() => patch({ text_align: v === "auto" ? null : v }, `已设为${lbl}`)}>{lbl}</button>
+
+          {/* 第 2 行：原文层显示 + 横竖排布（一键直点分段按钮） */}
+          <div className={isInfo ? "row" : "prop-grid2"}>
+            {!isInfo && (() => {
+              const onSegs = (cue.parts_onscreen ?? []).flatMap((on, i) => (on ? [i + 1] : []));
+              const autoTip = cue.onscreen ? `自动（${onscreenLbl("")}）`
+                : onSegs.length ? `自动（${onscreenLbl(`第 ${onSegs.join("、")} 段`)}）` : "自动（显示）";
+              const autoHideNow = (cue.onscreen || onSegs.length > 0) && !alwaysOn.length;
+              const curShow = cue.show_orig ?? "auto";
+              return (
+                <div className="prop-cell">
+                  <span className="lbl" title="输出的字幕里显示不显示原文（只影响有原文图层的方案）">原文</span>
+                  <div className="seg prop-seg">
+                    <button type="button" className={curShow === "auto" ? "on" : ""} title={autoTip}
+                            onClick={(e) => { e.currentTarget.blur(); patch({ show_orig: null }, "原文显示已恢复自动"); }}>
+                      {autoHideNow ? "自动(隐)" : "自动(显)"}
+                    </button>
+                    <button type="button" className={curShow === "on" ? "on" : ""} title="强制显示原文图层"
+                            onClick={(e) => { e.currentTarget.blur(); patch({ show_orig: "on" }, "已设为显示原文"); }}>显</button>
+                    <button type="button" className={curShow === "off" ? "on" : ""} title="强制隐藏原文图层"
+                            onClick={(e) => { e.currentTarget.blur(); patch({ show_orig: "off" }, "已设为不显示原文"); }}>隐</button>
+                  </div>
+                </div>
+              );
+            })()}
+            {(() => {
+              const curV = cue.vertical === true ? "v" : cue.vertical === false ? "h" : "auto";
+              return (
+                <div className="prop-cell" style={isInfo ? { flex: 1 } : undefined}>
+                  <span className="lbl">排布</span>
+                  <div className="seg prop-seg" title="字幕横排还是竖排（自动：贴在竖排画面字旁边时竖排，其余横排）">
+                    <button type="button" className={curV === "auto" ? "on" : ""}
+                            onClick={(e) => { e.currentTarget.blur(); patch({ vertical: null }, "已恢复自动排布方向"); }}>
+                      自动({autoV ? "竖" : "横"})
+                    </button>
+                    <button type="button" className={curV === "h" ? "on" : ""}
+                            onClick={(e) => { e.currentTarget.blur(); patch({ vertical: false }, "已设为横排"); }}>横</button>
+                    <button type="button" className={curV === "v" ? "on" : ""}
+                            onClick={(e) => { e.currentTarget.blur(); patch({ vertical: true }, "已设为竖排"); }}>竖</button>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* 第 3 行：左侧迷你 3×3 画面停靠盘 + 右侧文字对齐 & 跟随目标 */}
+          <div className="dock-row">
+            <div className="dock-left">
+              <div className="minidock" title="画面九宫格停靠（也可直接在视频画面上拖动字幕定位）">
+                {MINI_DOCK.map(([an, icon, tip]) => (
+                  <button type="button" key={an} className={!cue.pos && cue.align === an ? "on" : ""} title={tip}
+                          onClick={(e) => { e.currentTarget.blur(); patch({ align: an, pos: null }, `已放到${tip}`); }}>{icon}</button>
                 ))}
               </div>
-            </>);
-          })()}
-          {!["info", "name", "title"].includes(cue.type) && (() => {
-            // 原文要不要显示：默认画面上已经有这句硬字幕时不显示；审校时可以强制显示 / 不显示
-            const onSegs = (cue.parts_onscreen ?? []).flatMap((on, i) => (on ? [i + 1] : []));
-            const auto = cue.onscreen ? `自动（${onscreenLbl("")}）`
-              : onSegs.length ? `自动（${onscreenLbl(`第 ${onSegs.join("、")} 段`)}）` : "自动（显示）";
-            return (<>
-              <span className="lbl">原文</span>
-              <select className="inp" value={cue.show_orig ?? "auto"} title="输出的字幕里显示不显示原文（只影响有原文图层的方案）"
-                      onChange={(e) => patch({ show_orig: e.target.value === "auto" ? null : e.target.value }, "已更改原文显示")}>
-                <option value="auto">{auto}</option>
-                <option value="on">显示</option>
-                <option value="off">不显示</option>
-              </select>
+              {cue.pos ? (
+                <button type="button" className="dock-rst active" title="已在画面手动拖动定位，点击恢复自动位置"
+                        onClick={(e) => { e.currentTarget.blur(); patch({ pos: null, align: null }, "已恢复自动位置"); }}>手拖 · ↺自动</button>
+              ) : cue.align ? (
+                <button type="button" className="dock-rst active" title="点击恢复自动位置"
+                        onClick={(e) => { e.currentTarget.blur(); patch({ align: null, pos: null }, "已恢复自动位置"); }}>↺ 恢复自动</button>
+              ) : (
+                <span className="dock-rst dim">自动位置</span>
+              )}
+            </div>
+
+            <div className="dock-right">
               {(() => {
-                // 画面上打出来的台词 / 旁白：默认自动跟随对应硬字幕框，也可指定某块画面字或强制放回底部
+                const cur = cue.text_align ?? "auto";
+                const opts: [string, string, string][] = isVert
+                  ? [["auto", "默认", "默认对齐"], ["start", "顶", "顶对齐"], ["center", "中", "居中"], ["end", "底", "底对齐"]]
+                  : [["auto", "默认", "默认对齐"], ["start", "左", "左对齐"], ["center", "中", "居中"], ["end", "右", "右对齐"]];
+                return (
+                  <div className="prop-cell">
+                    <span className="lbl">对齐</span>
+                    <div className="seg prop-seg" title={isVert ? "竖排多列的列内垂直对齐（不影响画面位置）" : "横排多行的文字对齐（不影响画面位置）"}>
+                      {opts.map(([v, short, full]) => (
+                        <button type="button" key={v} className={cur === v ? "on" : ""} title={full}
+                                onClick={(e) => { e.currentTarget.blur(); patch({ text_align: v === "auto" ? null : v }, `已设为${full}`); }}>{short}</button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {!isInfo ? (() => {
                 const srcs = cue.sources.map((id) => items[id]).filter((it) => it?.rect && (it.src === "telop" || it.src === "info"));
-                if (!srcs.length && !cue.near) return null;
+                if (!srcs.length && !cue.near) return <div className="dim" style={{ fontSize: 11.5 }}>可在视频画面上直接拖动微调位置</div>;
                 const same = (a?: number[] | string | null, b?: number[]) => Array.isArray(a) && JSON.stringify(a) === JSON.stringify(b);
                 const value = cue.near === "bottom" ? "bottom"
                   : Array.isArray(cue.near) ? srcs.find((it) => same(cue.near, it.rect))?.id ?? "kept"
                   : "auto";
-                return (<>
-                  <span className="lbl">跟随</span>
-                  <select className="inp" value={value} disabled={!!cue.pos}
-                          title={cue.pos ? "已经在画面上手动放过位置，这一项不起作用（恢复自动后才按这里）" : "显示在画面上哪里：自动跟随对应的画面字、指定某块画面字，或脱离画面字放到底部"}
-                          onChange={(e) => {
-                            const v = e.target.value;
-                            if (v !== "kept") patch({ near: v === "auto" ? null : v === "bottom" ? "bottom" : items[v].rect }, "位置已更改");
-                          }}>
-                    <option value="auto">自动（跟随画面字）</option>
-                    <option value="bottom">底部（脱离画面字）</option>
-                    {srcs.map((it) => <option key={it.id} value={it.id}>跟着 {it.id}：{it.text.replace(/\n/g, " ").slice(0, 16)}</option>)}
-                    {value === "kept" && <option value="kept">跟着画面字（来源已变）</option>}
-                  </select>
-                </>);
+                return (
+                  <div className="prop-cell">
+                    <span className="lbl">跟随</span>
+                    <select className="inp" value={value} disabled={!!cue.pos}
+                            title={cue.pos ? "已在画面手动拖动定位（恢复自动后才按这里）" : "自动跟随对应的画面字、指定某块画面字，或脱离画面字放到底部"}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              e.currentTarget.blur();
+                              if (v !== "kept") patch({ near: v === "auto" ? null : v === "bottom" ? "bottom" : items[v].rect }, "位置已更改");
+                            }}>
+                      <option value="auto">自动（跟随画面字）</option>
+                      <option value="bottom">底部（脱离画面字）</option>
+                      {srcs.map((it) => <option key={it.id} value={it.id}>跟着 {it.id}：{it.text.replace(/\n/g, " ").slice(0, 14)}</option>)}
+                      {value === "kept" && <option value="kept">跟着画面字（来源已变）</option>}
+                    </select>
+                  </div>
+                );
+              })() : (() => {
+                const TOP = [0.3, 0.01, 0.7, 0.05];
+                const same = (a?: number[], b?: number[]) => JSON.stringify(a) === JSON.stringify(b);
+                const srcs = cue.sources.map((id) => items[id]).filter((it) => it?.rect);
+                const value = same(cue.rect, TOP) ? "top" : srcs.find((it) => same(it.rect, cue.rect))?.id ?? "auto";
+                return (
+                  <div className="prop-cell">
+                    <span className="lbl">跟随</span>
+                    <select className="inp" value={value} disabled={!!cue.pos}
+                            title={cue.pos ? "已在画面手动拖动定位（恢复自动后才按这里）" : "输出时译文贴在这处画面字旁边"}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              e.currentTarget.blur();
+                              patch({ rect: v === "auto" ? null : v === "top" ? TOP : items[v].rect }, "位置已更改");
+                            }}>
+                      <option value="auto">自动（主要画面字）</option>
+                      {srcs.map((it) => <option key={it.id} value={it.id}>跟着 {it.id}：{it.text.replace(/\n/g, " ").slice(0, 14)}</option>)}
+                      <option value="top">画面顶部</option>
+                    </select>
+                  </div>
+                );
               })()}
-            </>);
-          })()}
-          {["info", "name", "title"].includes(cue.type) && (() => {
-            // 说明类显示在哪：默认跟着最主要的那条画面字；识别错了可以改成跟着另一条，或者放到画面顶部
-            const TOP = [0.3, 0.01, 0.7, 0.05];
-            const same = (a?: number[], b?: number[]) => JSON.stringify(a) === JSON.stringify(b);
-            const srcs = cue.sources.map((id) => items[id]).filter((it) => it?.rect);
-            const value = same(cue.rect, TOP) ? "top" : srcs.find((it) => same(it.rect, cue.rect))?.id ?? "auto";
-            return (<>
-              <span className="lbl">跟随</span>
-              <select className="inp" value={value} disabled={!!cue.pos} title={cue.pos ? "已经在画面上手动放过位置，这一项不起作用（恢复自动后才按这里）" : "显示在画面上哪里（输出时译文贴在这处画面字旁边）"}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        patch({ rect: v === "auto" ? null : v === "top" ? TOP : items[v].rect }, "位置已更改");
-                      }}>
-                <option value="auto">自动（跟着最主要的画面字）</option>
-                {srcs.map((it) => <option key={it.id} value={it.id}>跟着 {it.id}：{it.text.replace(/\n/g, " ").slice(0, 16)}</option>)}
-                <option value="top">画面顶部</option>
-              </select>
-            </>);
-          })()}
-          {(() => {
-            const isInfo = ["info", "name", "title"].includes(cue.type);
-            const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
-            const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
-            const value = cue.vertical === true ? "v" : cue.vertical === false ? "h" : "auto";
-            return (<>
-              <span className="lbl">排布</span>
-              <select className="inp" value={value}
-                      title="字幕横排还是竖排（自动：贴在竖排画面字旁边时竖排，其余横排；可随时手动切换）"
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        patch({ vertical: v === "auto" ? null : v === "v" }, "已更改排布方向");
-                      }}>
-                <option value="auto">自动（{autoV ? "竖排" : "横排"}）</option>
-                <option value="h">横排</option>
-                <option value="v">竖排</option>
-              </select>
-            </>);
-          })()}
+            </div>
+          </div>
         </div>
+
+        {/* 3. 折叠记忆抽屉 ①：单条样式与高度微调（跨条记忆展开/收起状态） */}
         {(() => {
-          const isInfo = ["info", "name", "title"].includes(cue.type);
-          const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
-          const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
-          const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
           const ov = cue.style_override ?? {};
           const activeKeys = Object.entries(ov).filter(([, v]) => v !== null && v !== undefined && v !== "");
           const hasOv = activeKeys.length > 0;
@@ -1166,268 +1446,181 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
             setOv({ size_scale: v === 1 ? null : v }, `字号已调为 ${pct}%`);
           };
           const commitMaxRows = (raw: string) => {
-            const s = raw.trim();
+            const str = raw.trim();
             setMaxRowsDraft(null);
-            if (!s) {
+            if (!str) {
               if (ov.max_rows != null) setOv({ max_rows: null }, "列高已恢复自动");
               return;
             }
-            const n = Number(s);
+            const n = Number(str);
             if (!Number.isFinite(n)) return;
             const v = Math.max(1, Math.min(40, Math.round(n)));
             if (v === ov.max_rows) return;
             setOv({ max_rows: v }, `单列字数上限已设为 ${v}`);
           };
           const commitOutline = (raw: string) => {
-            const s = raw.trim();
+            const str = raw.trim();
             setOutlineDraft(null);
-            if (!s) {
+            if (!str) {
               if (ov.outline != null) setOv({ outline: null }, "描边已恢复默认");
               return;
             }
-            const n = Number(s);
+            const n = Number(str);
             if (!Number.isFinite(n)) return;
             const v = Math.max(0, Math.min(10, Math.round(n * 2) / 2));
             if (v === ov.outline) return;
             setOv({ outline: v }, "描边已更改");
           };
           return (
-            <details className="style-ov">
-              <summary>
-                <span>单条样式与高度微调</span>
-                {hasOv && <span className="chip ok" style={{ marginLeft: 6 }}>已微调 {activeKeys.length} 项</span>}
-              </summary>
-              <div className="meta-grid" style={{ marginTop: 8 }}>
-                <span className="lbl">字号</span>
-                <div className="row" style={{ gap: 6 }}>
-                  <input type="range" min={70} max={140} step={5} value={scalePct} style={{ flex: 1 }}
-                         onChange={(e) => setScaleDraft(Number(e.target.value))}
-                         onMouseUp={(e) => commitScale(Number((e.target as HTMLInputElement).value))}
-                         onTouchEnd={(e) => commitScale(Number((e.target as HTMLInputElement).value))}
-                         onKeyUp={(e) => commitScale(Number((e.target as HTMLInputElement).value))} />
-                  <span className="dim" style={{ minWidth: 38, textAlign: "right" }}>{scalePct}%</span>
-                </div>
-                {isVert ? (<>
-                  <span className="lbl">列高</span>
-                  <div className="row" style={{ gap: 6 }}>
-                    <input className="inp" type="number" min={3} max={40} placeholder="自动（按原竖条）"
-                           value={maxRowsDraft ?? (ov.max_rows == null ? "" : String(ov.max_rows))}
-                           title="竖排单列最多放几个字（调大可拉高单列，减少强行分列；回车或失焦生效）"
-                           onChange={(e) => setMaxRowsDraft(e.target.value)}
-                           onBlur={(e) => commitMaxRows(e.target.value)}
-                           onKeyDown={(e) => {
-                             if (e.key === "Enter") { commitMaxRows((e.target as HTMLInputElement).value); (e.target as HTMLInputElement).blur(); }
-                             else if (e.key === "Escape") { setMaxRowsDraft(null); (e.target as HTMLInputElement).blur(); }
-                           }} />
-                  </div>
-                </>) : (<>
-                  <span className="lbl">折行</span>
-                  <label className="row dim" style={{ gap: 6, cursor: "pointer" }} title="勾选后不再按全局行宽自动折行，仅按你手动输入的换行断行">
-                    <input type="checkbox" checked={!!ov.no_wrap}
-                           onChange={(e) => setOv({ no_wrap: e.target.checked ? true : null }, e.target.checked ? "已关闭自动折行" : "已恢复自动折行")} />
-                    不自动折行（保持单行）
-                  </label>
-                </>)}
-                <span className="lbl">颜色</span>
-                <div className="row" style={{ gap: 6 }}>
-                  <input type="color" value={ov.color || "#ffffff"}
-                         onChange={(e) => setOv({ color: e.target.value }, "文字颜色已更改")} />
-                  <span className="dim" style={{ fontSize: 11.5 }}>{ov.color || "跟随版式"}</span>
-                  {ov.color && <button className="btn sm" onClick={() => setOv({ color: null }, "文字颜色已恢复默认")}>清除</button>}
-                </div>
-                <span className="lbl">底框</span>
-                <div className="seg">
-                  {([["auto", "默认"], ["on", "开启"], ["off", "关闭"]] as const).map(([v, lbl]) => {
-                    const cur = ov.box === true ? "on" : ov.box === false ? "off" : "auto";
-                    return <button key={v} className={cur === v ? "on" : ""}
-                                   onClick={() => setOv({ box: v === "auto" ? null : v === "on" }, `底色框：${lbl}`)}>{lbl}</button>;
-                  })}
-                </div>
-                <span className="lbl">描边</span>
-                <div className="row" style={{ gap: 6 }}>
-                  <input className="inp" type="number" min={0} max={8} step={0.5} placeholder="默认"
-                         value={outlineDraft ?? (ov.outline == null ? "" : String(ov.outline))}
-                         onChange={(e) => setOutlineDraft(e.target.value)}
-                         onBlur={(e) => commitOutline(e.target.value)}
-                         onKeyDown={(e) => {
-                           if (e.key === "Enter") { commitOutline((e.target as HTMLInputElement).value); (e.target as HTMLInputElement).blur(); }
-                           else if (e.key === "Escape") { setOutlineDraft(null); (e.target as HTMLInputElement).blur(); }
-                         }} />
-                </div>
-                <span className="lbl">字体</span>
-                <select className="inp" value={ov.font ?? ""}
-                        onChange={(e) => setOv({ font: e.target.value || null }, e.target.value ? `字体已设为 ${e.target.value}` : "字体已恢复默认")}>
-                  <option value="">默认（跟随版式）</option>
-                  {knownFonts.map((f) => <option key={f} value={f}>{f}</option>)}
-                </select>
+            <div className={`insp-fold${panels.styleOv ? " open" : ""}`}>
+              <div className="insp-fold-hd" onClick={() => onTogglePanel("styleOv")}>
+                <span className="arr">{panels.styleOv ? "▾" : "▸"}</span>
+                <b>单条样式与高度微调</b>
+                {hasOv ? <span className="chip mini ok">已微调 {activeKeys.length} 项</span> : <span className="dim">字号 / 折行 / 颜色</span>}
+                <span className="sp" />
+                {hasOv && (
+                  <button type="button" className="btn sm ghost" onClick={(e) => { e.stopPropagation(); e.currentTarget.blur(); patch({ style_override: null }, "已恢复版式默认样式"); }}>
+                    重置
+                  </button>
+                )}
               </div>
-              {hasOv && (
-                <div className="row" style={{ marginTop: 8, justifyContent: "flex-end" }}>
-                  <button className="btn sm" onClick={() => patch({ style_override: null }, "已恢复版式默认样式")}>恢复版式默认</button>
+              {panels.styleOv && (
+                <div className="insp-fold-bd">
+                  <div className="kv" style={{ gridTemplateColumns: "44px 1fr", gap: "6px 8px" }}>
+                    <span className="lbl">字号</span>
+                    <div className="row" style={{ gap: 6 }}>
+                      <input type="range" min={70} max={140} step={5} value={scalePct} style={{ flex: 1 }}
+                             onChange={(e) => setScaleDraft(Number(e.target.value))}
+                             onMouseUp={(e) => { commitScale(Number((e.target as HTMLInputElement).value)); (e.target as HTMLInputElement).blur(); }}
+                             onTouchEnd={(e) => commitScale(Number((e.target as HTMLInputElement).value))}
+                             onKeyUp={(e) => commitScale(Number((e.target as HTMLInputElement).value))} />
+                      <span className="dim" style={{ minWidth: 38, textAlign: "right" }}>{scalePct}%</span>
+                    </div>
+                    {isVert ? (<>
+                      <span className="lbl">列高</span>
+                      <input className="inp" type="number" min={3} max={40} placeholder="自动（按原竖条）"
+                             value={maxRowsDraft ?? (ov.max_rows == null ? "" : String(ov.max_rows))}
+                             title="竖排单列最多放几个字（调大可拉高单列，减少强行分列；回车或失焦生效）"
+                             onChange={(e) => setMaxRowsDraft(e.target.value)}
+                             onBlur={(e) => commitMaxRows(e.target.value)}
+                             onKeyDown={(e) => {
+                               if (e.key === "Enter") { commitMaxRows((e.target as HTMLInputElement).value); (e.target as HTMLInputElement).blur(); }
+                               else if (e.key === "Escape") { setMaxRowsDraft(null); (e.target as HTMLInputElement).blur(); }
+                             }} />
+                    </>) : (<>
+                      <span className="lbl">折行</span>
+                      <label className="row dim" style={{ gap: 6, cursor: "pointer" }} title="勾选后不再按全局行宽自动折行，仅按你手动输入的换行断行">
+                        <input type="checkbox" checked={!!ov.no_wrap}
+                               onChange={(e) => { setOv({ no_wrap: e.target.checked ? true : null }, e.target.checked ? "已关闭自动折行" : "已恢复自动折行"); e.currentTarget.blur(); }} />
+                        不自动折行（保持单行）
+                      </label>
+                    </>)}
+                    <span className="lbl">底框</span>
+                    <div className="row" style={{ gap: 8 }}>
+                      <div className="seg">
+                        {([["auto", "默认"], ["on", "开启"], ["off", "关闭"]] as const).map(([v, lbl]) => {
+                          const cur = ov.box === true ? "on" : ov.box === false ? "off" : "auto";
+                          return <button type="button" key={v} className={cur === v ? "on" : ""}
+                                         onClick={(e) => { e.currentTarget.blur(); setOv({ box: v === "auto" ? null : v === "on" }, `底色框：${lbl}`); }}>{lbl}</button>;
+                        })}
+                      </div>
+                    </div>
+                    <span className="lbl">颜色</span>
+                    <div className="row" style={{ gap: 6 }}>
+                      <input type="color" value={ov.color || "#ffffff"}
+                             onChange={(e) => { setOv({ color: e.target.value }, "文字颜色已更改"); e.currentTarget.blur(); }} />
+                      <span className="dim" style={{ fontSize: 11.5 }}>{ov.color || "跟随版式"}</span>
+                      {ov.color && <button type="button" className="btn sm" onClick={(e) => { e.currentTarget.blur(); setOv({ color: null }, "文字颜色已恢复默认"); }}>清除</button>}
+                      <span className="sp" />
+                      <span className="lbl">描边</span>
+                      <input className="inp" style={{ width: 68 }} type="number" min={0} max={8} step={0.5} placeholder="默认"
+                             value={outlineDraft ?? (ov.outline == null ? "" : String(ov.outline))}
+                             onChange={(e) => setOutlineDraft(e.target.value)}
+                             onBlur={(e) => commitOutline(e.target.value)}
+                             onKeyDown={(e) => {
+                               if (e.key === "Enter") { commitOutline((e.target as HTMLInputElement).value); (e.target as HTMLInputElement).blur(); }
+                               else if (e.key === "Escape") { setOutlineDraft(null); (e.target as HTMLInputElement).blur(); }
+                             }} />
+                    </div>
+                    <span className="lbl">字体</span>
+                    <select className="inp" value={ov.font ?? ""}
+                            onChange={(e) => { setOv({ font: e.target.value || null }, e.target.value ? `字体已设为 ${e.target.value}` : "字体已恢复默认"); e.currentTarget.blur(); }}>
+                      <option value="">默认（跟随版式）</option>
+                      {knownFonts.map((f) => <option key={f} value={f}>{f}</option>)}
+                    </select>
+                  </div>
                 </div>
               )}
-            </details>
+            </div>
           );
         })()}
-        {cue.flags.length > 0 && <div className="row wrap" style={{ marginTop: 8 }}>{cue.flags.map((f) => <span key={f} className="chip warn">{FLAG_LBL[f] ?? f}</span>)}</div>}
-      </div>
 
-      <div className="isec">
-        <div className="row" style={{ marginBottom: 6 }}>
-          <h3 style={{ margin: 0 }}>字幕 <span className="dim" style={{ fontWeight: 400 }}>{multi ? `${segs.length} 段，输出时依次显示` : "1 段"}</span></h3>
-          <span className="sp" />
-          <button className="btn sm" disabled={busy || !canCut} title={canCut ? `在 ${fmt(time)} 处把第 ${curSeg + 1} 段分成两段（还是同一条字幕，文字按时间比例切开，之后可以改）` : "把播放头移到某一段中间"}
-                  onClick={() => onPieces({ action: "cut", t: time })}>✂ 在播放头分段</button>
-          {multi && <button className="btn sm" disabled={busy} title="每段拆成一条单独的字幕" onClick={() => onPieces({ action: "split", at: "all" })}>全部拆成单独字幕</button>}
-        </div>
-        {segs.map(([a, b], i) => (
-          <div key={i}>
-            {i > 0 && (
-              <div className="piece-gap">
-                <button className="btn sm" disabled={busy} title={`从 ${fmt(a)} 处拆成两条单独的字幕`} onClick={() => onPieces({ action: "split", at: i })}>✂ 拆成两条字幕</button>
-                <button className="btn sm" disabled={busy} title={`第 ${i} 段和第 ${i + 1} 段合成一段（一屏）`} onClick={() => onPieces({ action: "join", at: i })}>⤒ 和上一段合并</button>
+        {/* 4. 折叠记忆抽屉 ②：读音校对（默认收起，点开后切换上下条保持展开） */}
+        {words.length > 0 && (
+          <div className={`insp-fold${panels.ruby ? " open" : ""}`}>
+            <div className="insp-fold-hd" onClick={() => onTogglePanel("ruby")}>
+              <span className="arr">{panels.ruby ? "▾" : "▸"}</span>
+              <b>读音校对</b>
+              {guessCount > 0 ? <span className="chip mini warn">{guessCount} 处待确认</span> : <span className="dim">点汉字改读音</span>}
+            </div>
+            {panels.ruby && (
+              <div className="insp-fold-bd">
+                <div className="origedit">
+                  {words.map((w, wi) => w.segs.map((sg, si) => (sg.length > 1
+                    ? <ruby key={`${wi}-${si}`} className={w.guess ? "guess" : ""} title={w.guess ? "读音来自分词器，待确认" : ""}
+                            onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setPop({ wi, si, x: r.left, y: r.bottom + 6, value: sg[1]! }); }}>
+                        {sg[0]}<rt>{sg[1]}</rt></ruby>
+                    : <span key={`${wi}-${si}`}>{sg[0]}</span>)))}
+                </div>
               </div>
             )}
-            <div className={`piece-card ${i === curSeg ? "cur" : ""}`}>
-              <div className="row piece-time">
-                <b>第 {i + 1} 段</b>
-                <TimeInput value={a} now={time} onCommit={(v) => saveTime(i, 0, v)} />→
-                <TimeInput value={b} now={time} onCommit={(v) => saveTime(i, 1, v)} />
-                <span className="dim">{(b - a).toFixed(1)}s</span>
-                {multi && <span className="sp" />}
-                {multi && <button className="iconbtn" disabled={busy || i === 0} title="和上一段交换内容（改顺序；每屏的时间按来源重新算，手动调过的时间不变）"
-                                  onClick={() => onPieces({ action: "swap", seg: i, with: i - 1 })}>↑</button>}
-                {multi && <button className="iconbtn" disabled={busy || i === segs.length - 1} title="和下一段交换内容（改顺序）"
-                                  onClick={() => onPieces({ action: "swap", seg: i, with: i + 1 })}>↓</button>}
-              </div>
-              {multi && (() => {
-                // 这一段单独的类型 / 版式 / 原文显示；不设就跟随整条
-                const ty = cue.parts_type?.[i] ?? "";
-                const sh = cue.parts_show?.[i] ?? "";
-                const pl = cue.parts_layout?.[i] ?? "";
-                const layoutNames = Object.keys((s.config?.effective?.render?.layouts ?? {}) as Record<string, unknown>);
-                const autoOn = cue.show_orig ? (cue.show_orig === "on" ? "显示" : "不显示")
-                  : (cue.parts_onscreen?.[i] ? onscreenLbl("") : "显示");
+          </div>
+        )}
+
+        {/* 5. 折叠记忆抽屉 ③：来源对照（默认收起，标题行直显来源路数与徽标，跨条记忆状态） */}
+        <div className={`insp-fold${panels.sources ? " open" : ""}`}>
+          <div className="insp-fold-hd" onClick={() => onTogglePanel("sources")}>
+            <span className="arr">{panels.sources ? "▾" : "▸"}</span>
+            <b>来源对照</b>
+            <span className="dim">{cue.sources.length} 路</span>
+            <div className="row" style={{ gap: 3 }}>
+              {cue.sources.slice(0, 4).map((id) => <span key={id} className={`badge b-${id[0]}`}>{SRC_LBL[id[0]]}</span>)}
+              {cue.sources.length > 4 && <span className="dim">+{cue.sources.length - 4}</span>}
+            </div>
+          </div>
+          {panels.sources && (
+            <div className="insp-fold-bd">
+              {cue.sources.map((id) => {
+                const it = items[id];
+                if (!it) return null;
                 return (
-                  <div className="row wrap piece-opts">
-                    <span className="lbl">类型</span>
-                    <select className="inp" value={ty} onChange={(e) => onPieces({ action: "type", seg: i, type: e.target.value || null })}>
-                      <option value="">跟随整条（{TYPE_LBL[cue.type] ?? cue.type}）</option>
-                      {["dialogue", "monologue", "narration", "song", "sfx"].map((k) => <option key={k} value={k}>{TYPE_LBL[k]}</option>)}
-                      <option value="info">说明（拆成单独一条）</option>
-                    </select>
-                    <span className="lbl">版式</span>
-                    <select className="inp" value={pl} onChange={(e) => onPieces({ action: "layout", seg: i, layout: e.target.value || null })}>
-                      <option value="">跟随整条{cue.layout ? `（${cue.layout}）` : ""}</option>
-                      {pl && !layoutNames.includes(pl) && <option value={pl}>{pl}（已删除）</option>}
-                      {layoutNames.map((n) => <option key={n} value={n}>{n}</option>)}
-                    </select>
-                    <span className="lbl">原文</span>
-                    <select className="inp" value={sh} onChange={(e) => onPieces({ action: "show", seg: i, show: (e.target.value || null) as "on" | "off" | null })}>
-                      <option value="">跟随整条（{autoOn}）</option>
-                      <option value="on">显示</option>
-                      <option value="off">不显示</option>
-                    </select>
+                  <div key={id} className="srcitem">
+                    <span className={`badge b-${id[0]}`}>{SRC_LBL[id[0]]}</span><div className="tx">{it.text}</div>
+                    <div className="meta">{id} · {fmt(it.start)}–{fmt(it.end)}{it.ocr_score ? ` · 置信度 ${Math.round(it.ocr_score * 100)}%` : ""}</div>
+                    {it.asr_hint && <div className="meta" style={{ color: "var(--warn)" }}>语音参考：{it.asr_hint}</div>}
+                    {it.crop && s.pid && <img src={api.cropUrl(s.pid, it.crop)} alt={id} />}
                   </div>
                 );
-              })()}
-              <label className="lbl">原文</label>
-              <textarea className="inp ja" rows={2} value={texts.orig[i]} onChange={(e) => setPiece("orig", i, e.target.value)} onBlur={() => saveText("orig")} />
-              {d.targets.map((t) => (
-                <div key={t}>
-                  <label className="lbl">{langName(t, s.langs)}</label>
-                  <textarea className="inp" rows={2} style={{ fontSize: 15 }} value={texts[t][i]} onChange={(e) => setPiece(t, i, e.target.value)} onBlur={() => saveText(t)} />
-                </div>
-              ))}
+              })}
             </div>
-          </div>
-        ))}
-        <div className="row" style={{ marginTop: 8 }}>
-          <button className="btn sm" disabled={busy || aiBusy} onClick={retranslate} title={multi ? "整句一起重译，候选会按同样的段数分好" : "重新翻译这一句"}>
-            {alts === "loading" ? "⏳ 重译中…" : "↻ 整句重新翻译"}
-          </button>
-          <button className="btn sm" disabled={busy || aiBusy} onClick={relisten} title="截取这句前后 3 秒原声 + 画面帧 + 本集术语表，请大模型重新精听并给出原文和译文建议">
-            {heard === "loading" ? "⏳ 精听中…" : "🎧 重听这一句"}
-          </button>
-          <input className="inp" style={{ flex: 1 }} placeholder="附加要求，例如：更口语一点 / 注意当地地名" value={instr} onChange={(e) => setInstr(e.target.value)} />
+          )}
         </div>
-        {heard && (
-          <div className="alts">
-            {heard === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在截取原声和画面精听（可在右下角查看实时阶段或取消）…</div> : (
-              <button onClick={() => {
-                const body: Record<string, unknown> = { orig: heard.orig, parts: null };
-                if (heard.tr) body.tr = { [heard.lang || d.targets[0]]: heard.tr };
-                patch(body, "已按精听结果更新原文与译文（Ctrl+Z 可撤销）");
-                onClearHeard();
-              }}>
-                <div className="dim" style={{ fontSize: 11 }}>精听建议{heard.reason ? ` · ${heard.reason}` : ""}（点此采纳）</div>
-                <div className="piece ja">{heard.orig}</div>
-                {heard.tr && <div className="piece">{heard.tr}</div>}
-              </button>
-            )}
-          </div>
-        )}
-        {alts && (
-          <div className="alts">
-            {alts === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在请求大模型生成译文候选（可在右下角查看实时阶段或取消）…</div> : alts.map((alt) => {
-              // 分段变了（原文的“｜”位置不同）：原文一起换，每段时间按来源重新算
-              const resplit = alt.orig !== cue.orig.text;
-              const op = splitBars(alt.orig), tp = splitBars(alt.tr);
-              return (
-                <button key={alt.orig + alt.tr} onClick={() => {
-                  patch({ tr: { [d.targets[0]]: alt.tr }, ...(resplit ? { orig: alt.orig, parts: null } : {}) }, resplit ? "已替换译文并重新分段" : "已替换译文");
-                  onClearAlts();
-                }}>
-                  <div className="dim" style={{ fontSize: 11 }}>{tp.length > 1 ? `分 ${tp.length} 段` : "不分段"}{resplit ? " · 分段有调整" : ""}</div>
-                  {tp.map((p, i) => <div key={i} className="piece">{p}{resplit && op[i] && <div className="dim ja" style={{ fontSize: 11 }}>{op[i]}</div>}</div>)}
-                </button>
-              );
-            })}
-          </div>
-        )}
       </div>
 
-      {words.length > 0 && (
-        <div className="isec">
-          <h3>读音 <span className="dim" style={{ fontWeight: 400 }}>点汉字改读音</span></h3>
-          <div className="origedit">
-            {words.map((w, wi) => w.segs.map((sg, si) => (sg.length > 1
-              ? <ruby key={`${wi}-${si}`} className={w.guess ? "guess" : ""} title={w.guess ? "读音来自分词器，待确认" : ""}
-                      onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setPop({ wi, si, x: r.left, y: r.bottom + 6, value: sg[1]! }); }}>
-                  {sg[0]}<rt>{sg[1]}</rt></ruby>
-              : <span key={`${wi}-${si}`}>{sg[0]}</span>)))}
-          </div>
-        </div>
-      )}
-
-      <div className="isec">
-        <h3>来源对照 <span className="dim" style={{ fontWeight: 400 }}>{cue.sources.length} 路</span></h3>
-        {cue.sources.map((id) => {
-          const it = items[id];
-          if (!it) return null;
-          return (
-            <div key={id} className="srcitem">
-              <span className={`badge b-${id[0]}`}>{SRC_LBL[id[0]]}</span><div className="tx">{it.text}</div>
-              <div className="meta">{id} · {fmt(it.start)}–{fmt(it.end)}{it.ocr_score ? ` · 置信度 ${Math.round(it.ocr_score * 100)}%` : ""}</div>
-              {it.asr_hint && <div className="meta" style={{ color: "var(--warn)" }}>语音参考：{it.asr_hint}</div>}
-              {it.crop && s.pid && <img src={api.cropUrl(s.pid, it.crop)} alt={id} />}
-            </div>
-          );
-        })}
-      </div>
-
-      <div className="row wrap">
-        <button className="btn pri" disabled={busy} onClick={() => patch({ review: cue.review === "ok" ? "todo" : "ok" }, cue.review === "ok" ? "已改回待审校" : "已标记为已审")}>
-          {cue.review === "ok" ? "✓ 已审（点击撤销）" : "✓ 标记已审"}</button>
-        <button className={`btn ${cue.review === "flag" ? "warn" : ""}`} disabled={busy} title="有问题、回头再看：在「已标记」里能找到（播放时按 M）"
-                onClick={() => patch({ review: cue.review === "flag" ? "todo" : "flag" }, cue.review === "flag" ? "已取消标记" : "已标记，回头在「已标记」里找")}>
-          {cue.review === "flag" ? "⚑ 已标记（点击取消）" : "⚑ 标记"}</button>
-        <button className="btn" disabled={busy || !canSplit} title={canSplit ? `在 ${fmt(time)} 处拆成两条字幕` : "把播放头移到这条字幕中间"} onClick={onSplit}>✂ 在播放头拆成两条</button>
-        <button className="btn" disabled={busy || !prev} title={prev ? mergeTip(prev, cue) : "上面没有字幕"} onClick={onMergeUp}
-                onMouseEnter={() => prev && onHint(prev.id)} onMouseLeave={() => onHint(null)}>↑ 与上一条 #{index} 合并</button>
-        <button className="btn" disabled={busy || !next} title={next ? mergeTip(cue, next) : "下面没有字幕"} onClick={onMergeDown}
-                onMouseEnter={() => next && onHint(next.id)} onMouseLeave={() => onHint(null)}>↓ 与下一条 #{index + 2} 合并</button>
-        <button className="btn ghost" disabled={busy} title="删掉这一条（快捷键 Delete 或 Cmd/Ctrl+Backspace，Cmd/Ctrl+Z 可撤销）" onClick={() => patch({ delete: true }, "已删除（Ctrl/Cmd+Z 可撤销）")}>删除</button>
+      {/* 固定底栏：拆分、上下合并、删除 */}
+      <div className="insp-foot">
+        <button type="button" className="btn sm" disabled={busy || !canSplit} title={canSplit ? `在 ${fmt(time)} 处拆成两条字幕` : "把播放头移到这条字幕中间"}
+                onClick={(e) => { e.currentTarget.blur(); onSplit(); }}>✂ 拆成两条</button>
+        <button type="button" className="btn sm" disabled={busy || !prev} title={prev ? mergeTip(prev, cue) : "上面没有字幕"}
+                onClick={(e) => { e.currentTarget.blur(); onMergeUp(); }}
+                onMouseEnter={() => prev && onHint(prev.id)} onMouseLeave={() => onHint(null)}>↑ 合并 #{index}</button>
+        <button type="button" className="btn sm" disabled={busy || !next} title={next ? mergeTip(cue, next) : "下面没有字幕"}
+                onClick={(e) => { e.currentTarget.blur(); onMergeDown(); }}
+                onMouseEnter={() => next && onHint(next.id)} onMouseLeave={() => onHint(null)}>↓ 合并 #{index + 2}</button>
+        <span className="sp" />
+        <button type="button" className="btn sm ghost dim-danger" disabled={busy}
+                title="删掉这一条（快捷键 Delete 或 Cmd/Ctrl+Backspace，Cmd/Ctrl+Z 可撤销）"
+                onClick={(e) => { e.currentTarget.blur(); patch({ delete: true }, "已删除（Ctrl/Cmd+Z 可撤销）"); }}>删除</button>
       </div>
 
       {pop && (
@@ -1436,11 +1629,12 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
           <input className="inp ja" autoFocus value={pop.value} onChange={(e) => setPop({ ...pop, value: e.target.value })}
                  onKeyDown={(e) => { if (e.key === "Enter") saveReading(); if (e.key === "Escape") setPop(null); }} />
           <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
-            <button className="btn sm" onClick={() => setPop(null)}>取消</button><button className="btn sm pri" onClick={saveReading}>保存</button>
+            <button type="button" className="btn sm" onClick={() => setPop(null)}>取消</button>
+            <button type="button" className="btn sm pri" onClick={saveReading}>保存</button>
           </div>
         </div>
       )}
-    </>
+    </div>
   );
 }
 
@@ -1507,10 +1701,10 @@ function AlignSongModal({ pid, ids, seriesName, onClose, onAligned }: {
       <div className="row" style={{ marginBottom: 10 }}>
         <h3 style={{ margin: 0 }}>🎵 作为歌曲对齐（已选 {ids.length} 条）</h3>
         <span className="sp" />
-        <button className="btn sm pri" disabled={identifying || aligning} onClick={() => void runIdentify()}>
+        <button type="button" className="btn sm pri" disabled={identifying || aligning} onClick={() => void runIdentify()}>
           {identifying ? "🎧 辨曲查找中…" : "🎧 自动匹配作品库 / 听音辨曲"}
         </button>
-        <button className="btn sm ghost" disabled={aligning} onClick={onClose}>关闭</button>
+        <button type="button" className="modal-x" disabled={aligning} title="关闭（Esc）" onClick={onClose}>✕</button>
       </div>
 
       <div className="row wrap" style={{ gap: 12, marginBottom: 10 }}>

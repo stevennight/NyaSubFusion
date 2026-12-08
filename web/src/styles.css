@@ -151,7 +151,7 @@ table.tb { width: 100%; border-collapse: collapse }
 .stat .d { font-size: 11.5px; color: var(--tx3) }
 
 /* 审校 */
-.editor { display: grid; grid-template-columns: minmax(0, 1fr) 380px; grid-template-rows: auto auto 14px minmax(150px, 1fr); gap: 8px; height: 100%; padding: 12px; overflow: hidden; --pvh: 300px }
+.editor { display: grid; grid-template-columns: minmax(0, 1fr) 396px; grid-template-rows: auto auto 22px minmax(150px, 1fr); gap: 8px; height: 100%; padding: 12px; overflow: hidden; --pvh: 300px }
 .player { grid-column: 1; grid-row: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; min-width: 0 }
 .player .frame { width: min(100%, calc(var(--pvh) * 16 / 9)) }
 .pctl { width: 100% }
@@ -161,7 +161,7 @@ table.tb { width: 100%; border-collapse: collapse }
 .pctl .jumpbox { width: 84px; padding: 2px 6px; font-variant-numeric: tabular-nums; display: inline-block } .pctl .jumpbox.bad { border-color: var(--bad) }
 .iconbtn { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--line2); background: var(--panel2); display: grid; place-items: center; padding: 0; flex: none }
 .iconbtn.big { width: 36px; height: 36px; background: var(--acc); border-color: var(--acc); color: #2a0d18 }
-.inspector { grid-column: 2; grid-row: 1/5; overflow: auto; min-height: 0; display: flex; flex-direction: column; gap: 10px }
+.inspector { grid-column: 2; grid-row: 1/5; overflow: hidden; min-height: 0; display: flex; flex-direction: column; gap: 10px }
 .isec { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 12px }
 .timeline { grid-column: 1; grid-row: 2; display: flex; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); overflow: hidden; min-width: 0 }
 .tl-labels { width: 84px; flex: none; border-right: 1px solid var(--line); background: var(--bg2) }
@@ -182,7 +182,7 @@ table.tb { width: 100%; border-collapse: collapse }
 .blk2.marked::after { background: var(--bad) }
 .playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--acc); pointer-events: none; z-index: 3 }
 .cuelist { grid-column: 1; grid-row: 4; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); min-height: 0 }
-.cuelist .hd { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line) }
+.cuelist .hd { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap }
 .cuelist .bd { overflow: auto; flex: 1; min-height: 0 }
 .cuelist tr { cursor: pointer }
 .cuelist tr.sel td { background: #b49cff1c }
@@ -387,7 +387,7 @@ body.rowresize, body.rowresize * { cursor: row-resize !important; user-select: n
 .nav .sp { flex: 1 }
 .crumb { display: flex; align-items: center; gap: 6px; margin-left: 16px; color: var(--tx3); min-width: 0 }
 .crumb a { color: var(--tx2); cursor: pointer } .crumb a:hover { color: var(--tx) }
-.crumb strong { color: var(--tx); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 460px }
+.crumb strong { color: var(--tx); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: min(560px, 44vw) }
 .crumb .back { font-size: 12.5px }
 /* 桌面版自己的窗口按钮（没有系统标题栏）：贴着右上角，弹窗遮罩之上也能点 */
 .wctl { display: flex; align-self: stretch; margin-right: -14px; position: relative; z-index: 70 }
@@ -420,7 +420,7 @@ body.rowresize, body.rowresize * { cursor: row-resize !important; user-select: n
 .epbody.fill { overflow: clip }
 
 /* ---------- 输出页 ---------- */
-.out { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 14px; align-items: start }
+.out { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 14px; align-items: start }
 .olist { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px; position: sticky; top: 0; max-height: calc(100vh - 185px); overflow: auto }
 .grp { font-size: 11px; color: var(--tx3); padding: 10px 8px 3px; letter-spacing: .05em }
 .oi { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 7px; cursor: pointer }
@@ -572,3 +572,98 @@ table.tb { width: 100%; border-collapse: collapse }
 .batchnote textarea { font-size: 12px; resize: vertical }
 .aligngrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px }
 .aligngrid .btn { justify-content: center; padding: 3px 4px; font-size: 11.5px }
+
+/* ---------- 2026 布局与交互优化 ---------- */
+.modal-x { width: 28px; height: 28px; border-radius: 6px; border: 0; background: transparent; color: var(--tx2); display: inline-grid; place-items: center; font-size: 14px; line-height: 1; flex: none; padding: 0 }
+.modal-x:hover:not(:disabled) { background: var(--panel2); color: var(--tx) }
+.modal-x:disabled { opacity: .4; cursor: not-allowed }
+.btn.bad { background: var(--bad); border-color: var(--bad); color: #2a0505; font-weight: 600 }
+.btn.bad:hover:not(:disabled) { background: var(--bad); filter: brightness(1.08) }
+.btn.okb { border-color: #5fd39a66; background: #5fd39a18; color: var(--ok); font-weight: 600 }
+.btn.okb:hover:not(:disabled) { background: #5fd39a28; border-color: #5fd39a99 }
+.dim-danger { color: var(--tx3) }
+.dim-danger:hover:not(:disabled) { color: var(--bad) !important; border-color: #ff6b6b66 !important; background: #ff6b6b14 !important }
+.top-sep { width: 1px; height: 16px; background: var(--line2); margin: 0 2px; flex: none }
+
+/* 单集一体化单行工作顶栏 */
+.epbar { display: flex; align-items: center; gap: 10px; padding: 0 14px; background: var(--bg2); border-bottom: 1px solid var(--line); min-height: 44px; flex-wrap: wrap }
+.epbar .eptabs { padding: 0; margin: 0; border-bottom: 0; align-self: stretch }
+.epbar .eptabs button { padding: 0 14px; min-height: 43px; display: inline-flex; align-items: center }
+.epbar-sep { width: 1px; height: 18px; background: var(--line); flex: none }
+.epmeta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 4px 0 }
+.tpl-drop { position: relative; display: inline-flex }
+.tpl-menu { left: 0; right: auto; min-width: 230px; display: flex; flex-direction: column; gap: 2px }
+.tpl-menu .oi { width: 100%; border: 0; background: none; text-align: left; font-size: 12.5px; color: var(--tx) }
+.tpl-menu .oi:hover { background: var(--panel) }
+.runbar.compact { padding: 4px 0 }
+.runbar.compact .pending { max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+
+/* 审校页：时间轴缩放、快捷键气泡与右栏 Inspector */
+.splitter .tl-zoom { position: absolute; left: 0; display: inline-flex; align-items: center; gap: 6px; cursor: default; font-size: 11.5px }
+.splitter .tl-zoom input[type=range] { width: 96px; flex: none; height: 14px; margin: 0 }
+.hk-wrap { position: relative }
+.hk-menu { right: 0; bottom: calc(100% + 6px); top: auto; width: 300px; font-size: 12px }
+.hk-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 3px 0; color: var(--tx2) }
+.hk-row code { color: var(--tx); background: var(--bg); border: 1px solid var(--line); padding: 1px 5px; border-radius: 4px; font-size: 11px }
+
+.insp-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden }
+.insp-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 10px; background: var(--bg2); border-bottom: 1px solid var(--line); flex: none }
+.insp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px }
+.insp-body > .isec { padding: 10px; background: var(--bg2); border-color: #2c2c38 }
+.insp-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 7px 10px; background: var(--bg2); border-top: 1px solid var(--line); flex: none }
+
+.insp-props { display: flex; flex-direction: column; gap: 8px }
+.prop-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-width: 0 }
+.prop-cell { display: flex; align-items: center; gap: 6px; min-width: 0 }
+.prop-cell > .lbl { flex: none; font-size: 12px; color: var(--tx2) }
+.prop-cell > .inp { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px }
+.prop-seg { flex: 1; min-width: 0; display: flex }
+.prop-seg button { flex: 1; min-width: 0; padding: 3px 5px; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+
+.dock-row { display: flex; align-items: stretch; gap: 10px; padding-top: 2px }
+.dock-left { flex: none; display: flex; flex-direction: column; align-items: center; gap: 3px }
+.minidock { display: grid; grid-template-columns: repeat(3, 24px); grid-template-rows: repeat(3, 20px); gap: 2px; padding: 3px; background: var(--bg); border: 1px solid var(--line2); border-radius: 6px }
+.minidock button { border: 0; border-radius: 3px; background: var(--panel); color: var(--tx2); font-size: 11.5px; padding: 0; display: grid; place-items: center }
+.minidock button:hover { background: var(--panel2); color: var(--tx) }
+.minidock button.on { background: var(--acc); color: #2a0d18; font-weight: 700 }
+.dock-rst { border: 0; background: none; padding: 0; font-size: 11px; line-height: 1.2 }
+.dock-rst.active { color: var(--acc); cursor: pointer }
+.dock-rst.active:hover { text-decoration: underline }
+.dock-right { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 6px; padding: 2px 0 }
+
+.insp-fold { border: 1px solid #2c2c38; border-radius: 7px; background: var(--bg2); overflow: hidden; flex: none }
+.insp-fold-hd { display: flex; align-items: center; gap: 6px; padding: 7px 10px; cursor: pointer; font-size: 12.5px; user-select: none }
+.insp-fold-hd:hover { background: var(--panel2) }
+.insp-fold-hd b { font-weight: 600 }
+.insp-fold-hd .arr { color: var(--tx3); width: 10px; flex: none }
+.insp-fold-bd { padding: 8px 10px 10px; border-top: 1px solid var(--line) }
+
+/* 处理页：顶部流程横幅、输出联动入口、单行折叠日志 */
+.proc-runbar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin-bottom: 12px; flex-wrap: wrap }
+.steps-out-link { margin-top: 8px; padding: 8px 8px 6px; border-top: 1px dashed var(--line2); display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; border-radius: 6px }
+.steps-out-link:hover { background: var(--panel2) }
+.steps-out-link .nm { display: flex; flex-direction: column; min-width: 0 }
+.steps-out-link .nm b { font-size: 12.5px; font-weight: 500 }
+.steps-out-link .nm small { font-size: 11.5px; color: var(--tx3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.proc-log-card { padding: 10px 14px }
+.proc-log-hd { cursor: pointer; user-select: none }
+.proc-log-sub { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 460px }
+
+/* 输出页：快捷交付栏、收起预览与就地图层样式微调 */
+.out-deliver { display: flex; align-items: stretch; gap: 10px; margin-bottom: 12px; flex-wrap: wrap }
+.deliver-card { flex: 1 1 240px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; cursor: pointer }
+.deliver-card:hover { border-color: var(--line2); background: var(--panel2) }
+.deliver-card.active { border-color: #ff7aa866; background: #ff7aa80c }
+.deliver-card.running { border-color: var(--acc) }
+.deliver-card .dc-info { min-width: 0; display: flex; flex-direction: column; gap: 2px }
+.deliver-card .dc-info b { font-size: 13px; font-weight: 600 }
+.deliver-card .dc-info small { font-size: 11.5px; color: var(--tx3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.out-prev-open { align-self: center; flex: none }
+.oed.no-prev { grid-template-columns: minmax(0, 1fr) }
+.inline-layers { display: flex; flex-direction: column; gap: 6px }
+.inlay { border: 1px solid var(--line2); border-radius: 7px; background: var(--bg2); overflow: hidden }
+.inlay.open { border-color: var(--acc2) }
+.inlay-hd { display: flex; align-items: center; gap: 8px; padding: 6px 10px; cursor: pointer }
+.inlay-hd:hover { background: var(--panel2) }
+.inlay-hd b { font-weight: 500; font-size: 12.5px }
+.inlay-bd { padding: 10px 12px; border-top: 1px solid var(--line); background: var(--bg) }

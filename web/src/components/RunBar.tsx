@@ -8,7 +8,7 @@ export const REDO_STAGES = ["subs", "asr", "ocr", "ocr_refine", "align", "fuse",
 const UNTIL = ["subs", "asr", "ocr", "fuse", "organize", "translate", "annotate", "render"];
 export const KIND_LBL: Record<string, string> = { run: "运行", mux: "封装 MKV", burn: "压制硬字幕", broadcast: "导出广播字幕原样" };
 
-export function RunBar() {
+export function RunBar({ compact = false }: { compact?: boolean }) {
   const s = useStore();
   const o = s.runOpts;
   const unsaved = useUnsaved();
@@ -32,20 +32,30 @@ export function RunBar() {
   };
   const q = !s.running ? s.queued : null;   // 还在任务队列里排队（一次只做一件）
   const busy = s.running || !!q;
+  const fullStatus = s.running ? "正在运行：现在改的设置下次运行才生效"
+    : q ? `${KIND_LBL[q.kind]}排进了任务队列：${q.ahead ? `前面还有 ${q.ahead} 项，轮到了自动开始` : "马上开始…"}`
+    : unsaved ? "正在保存设置…"
+    : stale.length ? `已自动保存。下次运行会做：${stale.join(" → ")}` : "已自动保存。都是最新的";
+  const shortStatus = s.running ? "运行中（新改动下次生效）"
+    : q ? (q.ahead ? `排队中（前有 ${q.ahead} 项）` : "即将开始…")
+    : unsaved ? "保存中…"
+    : extra.length ? extra.join(" · ")
+    : stale.length ? `待运行 ${stale.length} 步` : "";
   return (
-    <div className="runbar" ref={box}>
-      <span className={`pending${busy ? " muted" : ""}`}>
-        {s.running ? "正在运行：现在改的设置下次运行才生效"
-          : q ? `${KIND_LBL[q.kind]}排进了任务队列：${q.ahead ? `前面还有 ${q.ahead} 项，轮到了自动开始（「任务」页能调整顺序）` : "马上开始…"}`
-          : unsaved ? "正在保存设置…"
-          : stale.length ? `已自动保存。下次运行会做：${stale.join(" → ")}` : "已自动保存。都是最新的"}
-        {extra.length > 0 && !busy && <span className="acc">（{extra.join("；")}）</span>}
-      </span>
-      {s.running && <button className="btn" onClick={s.cancel}>■ 停止</button>}
-      {q && <button className="btn" onClick={s.cancel}>取消排队</button>}
+    <div className={`runbar${compact ? " compact" : ""}`} ref={box}>
+      {(!compact || shortStatus) && (
+        <span className={`pending${busy ? " muted" : ""}`} title={fullStatus}>
+          {compact ? shortStatus : fullStatus}
+          {!compact && extra.length > 0 && !busy && <span className="acc">（{extra.join("；")}）</span>}
+        </span>
+      )}
+      {s.running && <button type="button" className="btn sm" onClick={s.cancel}>■ 停止</button>}
+      {q && <button type="button" className="btn sm" onClick={s.cancel}>取消排队</button>}
       <div className="runbtn">
-        <button className="btn pri" disabled={busy || unsaved} onClick={start}>{s.running ? "运行中…" : q ? "排队中…" : "▶ 运行"}</button>
-        <button className="btn pri runmore" disabled={busy} title="运行到哪一步、强制重做…" onClick={() => setMenu(!menu)}>▾</button>
+        <button type="button" className={`btn pri${compact ? " sm" : ""}`} disabled={busy || unsaved} title={fullStatus} onClick={start}>
+          {s.running ? "运行中…" : q ? "排队中…" : "▶ 运行"}
+        </button>
+        <button type="button" className={`btn pri runmore${compact ? " sm" : ""}`} disabled={busy} title="运行到哪一步、强制重做…" onClick={() => setMenu(!menu)}>▾</button>
       </div>
       {menu && (
         <div className="menu runmenu">

@@ -5,6 +5,7 @@ import { Modal } from "../components/Modal";
 import { lastPos, Player, type PlayerHandle } from "../components/Player";
 import { SaveChip, templateChange, useDoc, useDraft, useUnsaved, type ConfigDoc } from "../doc";
 import { usePreview } from "../hooks";
+import { isRealTextInput } from "./Editor";
 import { useStore } from "../store";
 import type { Annotate, Cfg, LangInfo, Layer, Layout, PreviewHl, Profile, Style } from "../types";
 import { fmt, langName, pct, setIn, STAGE_LBL, TYPE_LBL } from "../util";
@@ -101,6 +102,12 @@ export function OutputPage() {
   const { v: r, update, state } = useDraft(doc, load, write);
   const [sel, setSel] = useState("f:0");
   const [li, setLi] = useState(0);   // 版式里展开的图层（预览里框出来）
+  const [inlineStyleKey, setInlineStyleKey] = useState<string | null>(null);  // 字幕文件页就地展开微调的样式名（预览同步高亮）
+  const [showPrev, setShowPrev] = useState<boolean>(() => localStorage.getItem("nyasub.outPrev") !== "0");
+  const togglePrev = (v: boolean) => {
+    setShowPrev(v);
+    try { localStorage.setItem("nyasub.outPrev", v ? "1" : "0"); } catch { /* ignore */ }
+  };
   if (!doc || !r) return <div className="empty">加载中…</div>;
   const [kind, key] = [sel.slice(0, 1), sel.slice(2)];
   const episode = doc.kind === "episode";
@@ -118,20 +125,25 @@ export function OutputPage() {
     ?? (kind === "v" && key === "burn" && r.video.burn && r.video.burn !== "broadcast" ? r.video.burn : firstAss?.name);
   const ctx = { r, update, setSel, doc };
   const curLayout = kind === "l" ? r.layouts[key] : undefined;
-  const hl: PreviewHl | undefined = kind === "l" && curLayout?.layers[li]
-    ? { layout: key, layer: li }
-    : kind === "s" ? { style: key } : undefined;
-  const hlLabel = kind === "l" && curLayout?.layers[li]
-    ? `版式「${key}」› ${ROLE_LBL[curLayout.layers[li].role]}层`
-    : kind === "s" ? `样式「${key}」` : "";
+  const hl: PreviewHl | undefined = kind === "f" && inlineStyleKey && r.styles[inlineStyleKey]
+    ? { style: inlineStyleKey }
+    : kind === "l" && curLayout?.layers[li]
+      ? { layout: key, layer: li }
+      : kind === "s" ? { style: key } : undefined;
+  const hlLabel = kind === "f" && inlineStyleKey && r.styles[inlineStyleKey]
+    ? `样式「${inlineStyleKey}」`
+    : kind === "l" && curLayout?.layers[li]
+      ? `版式「${key}」› ${ROLE_LBL[curLayout.layers[li].role]}层`
+      : kind === "s" ? `样式「${key}」` : "";
 
   return (
     <div className="page outpage"><div className="wide">
+      {episode && <DeliveryBar r={r} sel={sel} setSel={setSel} showPrev={showPrev} onTogglePrev={togglePrev} />}
       <div className="out">
         <OutList {...ctx} sel={sel} bc={bc ?? null} subsRead={subsRead} state={state} />
-        <div className="oed">
+        <div className={`oed${episode && !showPrev ? " no-prev" : ""}`}>
           <div className="col">
-            {kind === "f" && prof && <FileEditor {...ctx} i={fileIdx} />}
+            {kind === "f" && prof && <FileEditor {...ctx} i={fileIdx} setInlineStyleKey={setInlineStyleKey} />}
             {kind === "f" && key === "broadcast" && <BroadcastEditor {...ctx} bc={bc ?? null} subsRead={subsRead} />}
             {kind === "v" && <VideoEditor {...ctx} mode={key as "mux" | "burn"} bc={bc ?? null} />}
             {kind === "l" && curLayout && <LayoutEditor {...ctx} name={key} li={li} setLi={setLi} />}
@@ -139,11 +151,103 @@ export function OutputPage() {
             {kind === "g" && <CleanEditor {...ctx} />}
             {((kind === "s" && !r.styles[key]) || (kind === "l" && !curLayout) || (kind === "f" && key !== "broadcast" && !prof)) && <div className="card dim">在左边选一项</div>}
           </div>
-          {episode ? <OutPreview profile={previewName} exportable={kind === "f" ? prof?.name : undefined} hl={hl} hlLabel={hlLabel} />
-            : <div className="card dim" style={{ fontSize: 12.5 }}>预览要用一集的画面和字幕，打开一集时在「输出」里看。</div>}
+          {episode ? (
+            showPrev ? <OutPreview profile={previewName} exportable={kind === "f" ? prof?.name : undefined} hl={hl} hlLabel={hlLabel} onCollapse={() => togglePrev(false)} />
+              : null
+          ) : <div className="card dim" style={{ fontSize: 12.5 }}>预览要用一集的画面和字幕，打开一集时在「输出」里看。</div>}
         </div>
       </div>
     </div></div>
+  );
+}
+
+/** 单集输出页顶部的快捷交付栏：把“立即导出字幕 / 封装 MKV / 压制硬字幕”与下方复杂样式配置分离 */
+function DeliveryBar({ r, sel, setSel, showPrev, onTogglePrev }: {
+  r: R; sel: string; setSel: (s: string) => void; showPrev: boolean; onTogglePrev: (v: boolean) => void;
+}) {
+  const s = useStore();
+  const [exporting, setExporting] = useState(false);
+  const enabled = r.profiles.filter((p) => p.enabled);
+  const hasCues = !!s.data?.cues.length;
+  const hasVideo = !!s.summary?.meta?.video;
+  const busy = s.running || !!s.queued;
+  const muxProg = s.running && s.progress?.stage === "mux" ? s.progress : null;
+  const burnProg = s.running && s.progress?.stage === "burn" ? s.progress : null;
+  const doneMux = s.summary?.videos?.mux;
+  const doneBurn = s.summary?.videos?.burn;
+
+  const exportAllSubs = async () => {
+    if (!s.pid || !enabled.length || exporting) return;
+    setExporting(true);
+    try {
+      const res = await api.export(s.pid, enabled.map((p) => p.name));
+      s.toast(`已导出 ${res.files.length} 个字幕文件：${res.files.join("、")}`);
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="out-deliver">
+      <div className={`deliver-card${sel.startsWith("f:") ? " active" : ""}`} onClick={() => setSel("f:0")}>
+        <div className="dc-info">
+          <div className="row" style={{ gap: 6 }}>
+            <b>字幕文件</b>
+            <span className="chip mini">{enabled.length} 个启用</span>
+          </div>
+          <small>{enabled.length ? enabled.map((p) => `${p.name}.${p.format}`).join(" · ") : "未启用任何字幕文件"}</small>
+        </div>
+        <button type="button" className="btn sm pri" disabled={!hasCues || !enabled.length || exporting}
+                title={!hasCues ? "请先在「处理」页运行生成字幕" : "立即把所有已启用的字幕文件写入视频同目录"}
+                onClick={(e) => { e.stopPropagation(); e.currentTarget.blur(); void exportAllSubs(); }}>
+          {exporting ? "导出中…" : "导出全部字幕"}
+        </button>
+      </div>
+
+      <div className={`deliver-card${sel === "v:mux" ? " active" : ""}`} onClick={() => setSel("v:mux")}>
+        <div className="dc-info">
+          <div className="row" style={{ gap: 6 }}>
+            <b>封装软字幕 MKV</b>
+            {doneMux && <span className="chip mini ok">已输出</span>}
+            {r.video.mode === "mux" && <span className="chip mini acc">运行完自动</span>}
+          </div>
+          <small>{muxProg ? `正在封装 ${pct(muxProg)}%…` : "内嵌字幕轨与子集字体，几秒完成"}</small>
+        </div>
+        {muxProg ? (
+          <button type="button" className="btn sm" onClick={(e) => { e.stopPropagation(); s.cancel(); }}>取消</button>
+        ) : (
+          <button type="button" className="btn sm" disabled={!hasCues || busy}
+                  title={!hasCues ? "先运行生成字幕" : "点击卡片可调轨道与字体，点此按钮立即封装"}
+                  onClick={(e) => { e.stopPropagation(); e.currentTarget.blur(); s.exportVideo("mux"); }}>现在封装</button>
+        )}
+      </div>
+
+      <div className={`deliver-card${sel === "v:burn" ? " active" : ""}${burnProg ? " running" : ""}`} onClick={() => setSel("v:burn")}>
+        <div className="dc-info">
+          <div className="row" style={{ gap: 6 }}>
+            <b>压制硬字幕 MP4</b>
+            {doneBurn && <span className="chip mini ok">已输出</span>}
+            {r.video.mode === "burn" && <span className="chip mini acc">运行完自动</span>}
+          </div>
+          <small>{burnProg ? `正在压制 ${pct(burnProg)}%…` : `压入 ${r.video.burn || enabled[0]?.name || "默认字幕"} · ${r.video.encoder}`}</small>
+        </div>
+        {burnProg ? (
+          <button type="button" className="btn sm" onClick={(e) => { e.stopPropagation(); s.cancel(); }}>停止</button>
+        ) : (
+          <button type="button" className="btn sm" disabled={!hasCues || !hasVideo || busy}
+                  title={!hasCues ? "先运行生成字幕" : "点击卡片可调编码与画质，点此按钮立即压制"}
+                  onClick={(e) => { e.stopPropagation(); e.currentTarget.blur(); s.exportVideo("burn"); }}>现在压制</button>
+        )}
+      </div>
+
+      {!showPrev && (
+        <button type="button" className="btn sm out-prev-open" title="展开右侧实时画面预览" onClick={() => onTogglePrev(true)}>
+          ⇤ 展开画面预览
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -407,13 +511,15 @@ function ImportItems<T extends { base?: string }>({ kind, existing, factory, doc
 }
 
 // ---------------- 字幕文件 ----------------
-function FileEditor({ r, update, setSel, doc, i }: {
+function FileEditor({ r, update, setSel, doc, i, setInlineStyleKey }: {
   r: R; update: Upd; setSel: (s: string) => void; doc: ConfigDoc; i: number;
+  setInlineStyleKey: (k: string | null) => void;
 }) {
   const s = useStore();
   const p = r.profiles[i];
   const [name, setName] = useState(p.name);
-  useEffect(() => { setName(p.name); }, [i]);  // eslint-disable-line react-hooks/exhaustive-deps
+  const [openLayerIdx, setOpenLayerIdx] = useState<number | null>(null);
+  useEffect(() => { setName(p.name); setOpenLayerIdx(null); setInlineStyleKey(null); }, [i]);  // eslint-disable-line react-hooks/exhaustive-deps
   const src = s.data?.src ?? String(doc.effective.project?.source ?? "auto");
   const targets: string[] = s.data?.targets ?? doc.effective.project?.targets ?? [];
   const updP = (patch: Partial<Profile>) => update((x) => ({ ...x, profiles: x.profiles.map((q, j) => (j === i ? { ...q, ...patch } : q)) }));
@@ -478,14 +584,113 @@ function FileEditor({ r, update, setSel, doc, i }: {
         <span className="lbl">默认版式</span>
         <div className="col" style={{ gap: 3 }}>
           <div className="row">
-            <select className="inp" value={p.default_layout} onChange={(e) => updP({ default_layout: e.target.value })}>
+            <select className="inp" value={p.default_layout} onChange={(e) => { updP({ default_layout: e.target.value }); setOpenLayerIdx(null); setInlineStyleKey(null); }}>
               {!r.layouts[p.default_layout] && <option value={p.default_layout}>{p.default_layout}（没有这个版式）</option>}
               {layoutNames.map((n) => <option key={n} value={n}>{n}</option>)}
             </select>
-            <span className="link" onClick={() => setSel(`l:${r.layouts[p.default_layout] ? p.default_layout : r.fallback_layout}`)}>编辑这个版式 →</span>
+            <span className="link" onClick={() => setSel(`l:${r.layouts[p.default_layout] ? p.default_layout : r.fallback_layout}`)}>完整版式设置 →</span>
           </div>
           <span className="hint">{layoutSummary(dlay)}</span>
         </div>
+        {dlay && (() => {
+          const layKey = r.layouts[p.default_layout] ? p.default_layout : r.fallback_layout;
+          const styleNames = Object.keys(r.styles);
+          const updLayLayer = (k: number, patch: Partial<Layer>) => update((x) => ({
+            ...x,
+            layouts: {
+              ...x.layouts,
+              [layKey]: {
+                ...x.layouts[layKey],
+                layers: x.layouts[layKey].layers.map((ly, m) => (m === k ? { ...ly, ...patch } : ly)),
+              },
+            },
+          }));
+          const updSt = (stKey: string, patch: Partial<Style>) => update((x) => ({
+            ...x,
+            styles: { ...x.styles, [stKey]: { ...x.styles[stKey], ...patch } },
+          }));
+          return (
+            <>
+              <span className="lbl">图层与字号</span>
+              <div className="inline-layers">
+                {dlay.layers.map((l, k) => {
+                  const stKey = r.styles[l.style] ? l.style : r.fallback_style;
+                  const st = r.styles[stKey];
+                  const isOpen = openLayerIdx === k;
+                  return (
+                    <div key={k} className={`inlay${isOpen ? " open" : ""}`}>
+                      <div className="inlay-hd" onClick={() => {
+                        const next = isOpen ? null : k;
+                        setOpenLayerIdx(next);
+                        setInlineStyleKey(next !== null ? stKey : null);
+                      }}>
+                        <Swatch st={st} />
+                        <b>{ROLE_LBL[l.role]}层</b>
+                        <span className="dim">{st ? `${stKey} · ${st.font} ${st.size}` : stKey}</span>
+                        {l.annotate.kind !== "none" && <span className="chip mini">{ANN_LBL[l.annotate.kind]}</span>}
+                        <span className="sp" />
+                        <div className="seg" onClick={(e) => e.stopPropagation()}>
+                          {(l.role === "original" ? (["on", "auto", "off"] as const) : (["on", "off"] as const)).map((v) => (
+                            <button type="button" key={v} className={l.show === v ? "on" : ""}
+                                    title={v === "auto" ? "画面已有原文硬字幕时不重复显示" : ""}
+                                    onClick={(e) => { e.currentTarget.blur(); updLayLayer(k, { show: v }); }}>
+                              {{ on: "开", auto: "自动", off: "关" }[v]}
+                            </button>
+                          ))}
+                        </div>
+                        <span className="link" style={{ fontSize: 12 }}>{isOpen ? "收起 ▴" : "调字号/颜色 ▾"}</span>
+                      </div>
+                      {isOpen && st && (
+                        <div className="inlay-bd">
+                          <div className="kv" style={{ gridTemplateColumns: "60px 1fr", gap: "6px 8px" }}>
+                            <span className="lbl">引用样式</span>
+                            <div className="row">
+                              <select className="inp" style={{ maxWidth: 160 }} value={l.style} onChange={(e) => {
+                                updLayLayer(k, { style: e.target.value });
+                                setInlineStyleKey(e.target.value);
+                                e.currentTarget.blur();
+                              }}>
+                                {styleNames.map((n) => <option key={n} value={n}>{n}</option>)}
+                              </select>
+                              <span className="hint">（共享样式，改了其它引用「{stKey}」的版式同步生效）</span>
+                              <span className="sp" />
+                              <span className="link" onClick={() => setSel(`s:${stKey}`)}>更多样式项 →</span>
+                            </div>
+                            <span className="lbl">字体</span>
+                            <input className="inp" list="out-fonts" value={st.font} onChange={(e) => updSt(stKey, { font: e.target.value })} />
+                            <span className="lbl">字号</span>
+                            <div className="row">
+                              <input type="range" min={14} max={120} value={st.size}
+                                     onChange={(e) => updSt(stKey, { size: Number(e.target.value) })}
+                                     onMouseUp={(e) => e.currentTarget.blur()} />
+                              <span className="dim" style={{ width: 28 }}>{st.size}</span>
+                            </div>
+                            <span className="lbl">颜色描边</span>
+                            <div className="row wrap">
+                              <input type="color" value={st.color} title="文字颜色" onChange={(e) => { updSt(stKey, { color: e.target.value }); e.currentTarget.blur(); }} />
+                              <label className="row dim"><input type="checkbox" checked={st.bold} onChange={(e) => { updSt(stKey, { bold: e.target.checked }); e.currentTarget.blur(); }} />粗体</label>
+                              {!st.box && (
+                                <>
+                                  <span className="dim" style={{ marginLeft: 6 }}>描边</span>
+                                  <input type="color" value={st.outline_color} title="描边颜色" onChange={(e) => { updSt(stKey, { outline_color: e.target.value }); e.currentTarget.blur(); }} />
+                                  <input type="range" style={{ maxWidth: 90 }} min={0} max={8} step={0.2} value={st.outline}
+                                         onChange={(e) => updSt(stKey, { outline: Number(e.target.value) })}
+                                         onMouseUp={(e) => e.currentTarget.blur()} />
+                                  <span className="dim">{st.outline}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <datalist id="out-fonts">{FONTS.map((f) => <option key={f} value={f} />)}</datalist>
+              </div>
+            </>
+          );
+        })()}
         <span className="lbl">单条覆盖</span>
         <label className="row">
           <input type="checkbox" checked={p.follow_cue_layout ?? true} onChange={(e) => updP({ follow_cue_layout: e.target.checked })} />
@@ -1104,7 +1309,9 @@ function CleanEditor({ r, update }: { r: R; update: Upd }) {
 }
 
 // ---------------- 预览 ----------------
-function OutPreview({ profile, exportable, hl, hlLabel }: { profile?: string; exportable?: string; hl?: PreviewHl; hlLabel: string }) {
+function OutPreview({ profile, exportable, hl, hlLabel, onCollapse }: {
+  profile?: string; exportable?: string; hl?: PreviewHl; hlLabel: string; onCollapse?: () => void;
+}) {
   const s = useStore();
   const d = s.data;
   const preview = usePreview(profile);
@@ -1120,27 +1327,48 @@ function OutPreview({ profile, exportable, hl, hlLabel }: { profile?: string; ex
     const t = setTimeout(() => player.current?.seek(firstT + 0.5), 400);
     return () => clearTimeout(t);
   }, [firstT]);
+  // 输出页按空格同样支持播停预览画面（防焦点留在滑块/开关上误触）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector(".modal") || e.defaultPrevented) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const active = document.activeElement as HTMLElement | null;
+      if (e.code === "Space" && !mod && !e.altKey && !isRealTextInput(active)) {
+        e.preventDefault();
+        if (active && active !== document.body) active.blur?.();
+        player.current?.toggle();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
   if (!d) return <div className="card dim">加载中…</div>;
   const pick = <T,>(xs: T[]) => xs.filter((_, i) => i % Math.max(1, Math.floor(xs.length / 6)) === 0).slice(0, 6);
   const samples = d.cues.length ? pick(d.cues).map((c) => ({ t: c.start + 0.3, label: c.orig.text.slice(0, 8) }))
     : pick(d.subs.length ? d.subs : d.ocr).map((c) => ({ t: c.start + 0.3, label: c.text.slice(0, 8) }));
   return (
     <div className="card outprev">
-      <div className="row" style={{ marginBottom: 8 }}><h3 style={{ margin: 0 }}>预览</h3><span className="dim">{profile ?? ""}</span><span className="sp" />
-        {hlLabel && <span className="hint" title="画面上虚线框出来的是正在改的这一项；这一刻没有它的字幕时看不到框，可以点下面的时间跳过去">虚线框：{hlLabel}</span>}</div>
+      <div className="row" style={{ marginBottom: 8 }}>
+        <h3 style={{ margin: 0 }}>预览</h3>
+        <span className="dim">{profile ?? ""}</span>
+        {hlLabel && <span className="hint" title="画面上虚线框出来的是正在改的这一项">· 虚线框：{hlLabel}</span>}
+        <span className="sp" />
+        {onCollapse && <button type="button" className="btn sm ghost" title="收起右侧画面预览，加宽左侧配置区" onClick={onCollapse}>收起预览 ⇥</button>}
+      </div>
       <Player ref={player} preview={preview} onTime={onTime} controls hl={hl} />
       {samples.length > 0 && (
         <div className="row wrap" style={{ marginTop: 8 }}>
           <span className="dim">跳到：</span>
-          {samples.map((c, i) => <button key={i} className="btn sm" onClick={() => player.current?.seek(c.t)}>{fmt(c.t).slice(0, 5)}{c.label ? ` ${c.label}` : ""}</button>)}
+          {samples.map((c, i) => <button type="button" key={i} className="btn sm" onClick={(e) => { e.currentTarget.blur(); player.current?.seek(c.t); }}>{fmt(c.t).slice(0, 5)}{c.label ? ` ${c.label}` : ""}</button>)}
         </div>
       )}
       <div className="row" style={{ marginTop: 10 }}>
-        {exportable && <button className="btn pri" onClick={async () => {
+        {exportable && <button type="button" className="btn sm" onClick={async (e) => {
+          e.currentTarget.blur();
           if (!s.pid) return;
-          try { const res = await api.export(s.pid, [exportable]); s.toast(`已导出：${res.files.join("、")}`); } catch (e) { s.setError((e as Error).message); }
-        }}>导出这个文件</button>}
-        <span className="hint">预览和导出的 ASS 用同一套排版；带注音的 ASS 播放端需要有同一字体。</span>
+          try { const res = await api.export(s.pid, [exportable]); s.toast(`已导出：${res.files.join("、")}`); } catch (err) { s.setError((err as Error).message); }
+        }}>仅导出此文件</button>}
+        <span className="hint">预览和导出的 ASS 用同一套排版；按空格可播停。</span>
       </div>
     </div>
   );

@@ -479,7 +479,11 @@ export function Timeline(p: Props) {
   for (let s = 0; s <= p.duration; s += step) ticks.push(s);
 
   return (
-    <div className="timeline" ref={root}>
+    <div className="timeline" ref={root} onMouseDownCapture={(e) => {
+      if ((e.target as HTMLElement)?.closest?.(".tl-menu")) return;
+      const ae = document.activeElement as HTMLElement | null;
+      if (ae && ae !== document.body) ae.blur?.();
+    }}>
       {menu?.src && (() => {
         const c = menu.src, used = cueOf.current[c.id], selCue = p.cues.find((x) => x.id === p.selected);
         const inSel = !!selCue?.sources.includes(c.id);

@@ -27,7 +27,7 @@ export function TemplateDialog({ doc, onClose, onRestoredLastRun }: { doc: Confi
     <Modal onClose={onClose} width={820}>
       <div className="row" style={{ marginBottom: 6 }}>
         <h3 style={{ margin: 0 }}>和模板不同的 {changes.length} 项</h3><span className="chip tpl">模板：{templateTitle(t)}</span>
-        <span className="sp" /><button className="btn sm ghost" onClick={onClose}>关闭</button>
+        <span className="sp" /><button type="button" className="modal-x" title="关闭（Esc）" onClick={onClose}>✕</button>
       </div>
       <div className="hint" style={{ marginBottom: 10 }}>
         逐项决定用哪边的；被改掉的那份先备份。所属作品、外挂字幕文件、节目说明只属于这一集，不列出。

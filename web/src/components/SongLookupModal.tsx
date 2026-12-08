@@ -373,7 +373,7 @@ export function SongLookupModal(props: SongLookupPanelProps & { heading?: string
       <div className="row" style={{ marginBottom: 10 }}>
         <h3 style={{ margin: 0 }}>{heading}</h3>
         <span className="sp" />
-        <button className="btn sm ghost" onClick={onClose}>关闭</button>
+        <button type="button" className="modal-x" title="关闭（Esc）" onClick={onClose}>✕</button>
       </div>
       <SongLookupPanel {...rest} onCancel={onClose} />
     </Modal>

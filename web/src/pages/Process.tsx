@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { api } from "../api";
 import { ModelPicker } from "../components/ModelPicker";
 import { RegionEditor, type Region } from "../components/RegionEditor";
-import { REDO_STAGES } from "../components/RunBar";
+import { REDO_STAGES, RunBar } from "../components/RunBar";
 import { SeriesPicker } from "../components/SeriesPicker";
 import { SaveChip, templateChange, useDoc, useDraft, useUnsaved, type ConfigDoc } from "../doc";
 import { showVal, stepOf } from "../settingLabels";
@@ -23,14 +23,14 @@ const ASR_API_KINDS = {
 };
 const LLM_MODE: Record<string, string> = { auto: "自动", api: "调接口", export: "导出任务文件", off: "不翻译" };
 
-type StepId = "basic" | "subs" | "asr" | "ocr" | "ocr_refine" | "align" | "fuse" | "organize" | "translate" | "annotate" | "render" | "video";
+type StepId = "basic" | "subs" | "asr" | "ocr" | "ocr_refine" | "align" | "fuse" | "organize" | "translate";
+const VALID_STEPS: StepId[] = ["basic", "subs", "asr", "ocr", "ocr_refine", "align", "fuse", "organize", "translate"];
 const GROUPS: { title: string; sub?: string; steps: StepId[] }[] = [
   { title: "开始", steps: ["basic"] },
   { title: "来源", sub: "识别出原文", steps: ["subs", "asr", "ocr", "ocr_refine"] },
   { title: "合成", sub: "合成一份字幕", steps: ["align", "fuse", "organize", "translate"] },
-  { title: "输出", sub: "设置在「输出」页", steps: ["annotate", "render", "video"] },
 ];
-const STEP_NAME: Record<StepId, string> = { ...STAGE_LBL, basic: "语言与作品", video: "生成视频" } as Record<StepId, string>;
+const STEP_NAME: Record<StepId, string> = { ...STAGE_LBL, basic: "语言与作品" } as Record<StepId, string>;
 // 每一步开关的是哪个设置（开 / 关两个值）
 const TOGGLE: Partial<Record<StepId, [string, unknown, unknown]>> = {
   subs: ["subs.enabled", true, false], asr: ["asr.enabled", true, false], ocr: ["ocr.enabled", true, false], ocr_refine: ["ocr.refine", "vlm", "none"],
@@ -116,7 +116,10 @@ export function ProcessPage({ onTab }: { onTab: (t: "review" | "output" | "notes
   const touched = useRef(new Set<string>());
   const { v: draft, update, state } = useDraft<Cfg>(doc, (d) => structuredClone(d.raw),
     (raw, v) => [...touched.current].reduce((out, p) => setIn(out, p, deepGet(v, p)), raw));
-  const [step, setStep] = useState<StepId>(() => (localStorage.getItem("nyasub.step") as StepId) || "basic");
+  const [step, setStep] = useState<StepId>(() => {
+    const saved = localStorage.getItem("nyasub.step") as StepId;
+    return VALID_STEPS.includes(saved) ? saved : "basic";
+  });
   const [modelLists, setModelLists] = useState<ModelCache>({});
   useEffect(() => { localStorage.setItem("nyasub.step", step); }, [step]);
   const episode = doc?.kind === "episode";
@@ -164,14 +167,21 @@ export function ProcessPage({ onTab }: { onTab: (t: "review" | "output" | "notes
   const seconds = (st: string) => (st in s.liveSec ? s.liveSec[st] : ["pending", "running"].includes(status[st]) ? null
     : s.summary?.plan.find((p) => p.stage === st)?.seconds);
   const note = (st: string) => (st === "render" ? s.summary?.render?.note : s.summary?.plan.find((p) => p.stage === st)?.note);
-  const vmode = String(val("render.video.mode") ?? "off");
-  const stepStatus = (id: StepId): string => (id === "basic" ? "" : id === "video" ? (vmode === "off" ? "off" : status[vmode] ?? "missing") : status[id] ?? "missing");
+  const stepStatus = (id: StepId): string => (id === "basic" ? "" : status[id] ?? "missing");
   const changes = doc.template?.changes ?? [];
   const diffs = (id: StepId) => changes.filter((c) => stepOf(c.keys) === id);
   const ctx: StepCtx = { doc, val, rawVal, set, modelLists, modelKey, fetchModels, episode, onTab, status: stepStatus, note, seconds, diffs };
 
   return (
     <div className="page"><div className="wide">
+      {episode && (
+        <div className="card proc-runbar">
+          <span className={`dot ${s.running ? "run" : (s.summary?.plan ?? []).some((p) => !["done", "off", "empty"].includes(p.status)) ? "stale" : "done"}`} />
+          <b style={{ fontSize: 13.5 }}>{s.running ? "处理流水线运行中" : "处理流水线"}</b>
+          <span className="sp" />
+          <RunBar />
+        </div>
+      )}
       <div className="md">
         <div className="steps">
           <div className="row" style={{ padding: "2px 6px 4px" }}><span className="grp" style={{ padding: 0 }}>步骤</span><span className="sp" /><SaveChip state={state} /></div>
@@ -181,6 +191,13 @@ export function ProcessPage({ onTab }: { onTab: (t: "review" | "output" | "notes
               {g.steps.map((id) => <StepRow key={id} id={id} ctx={ctx} sel={step === id} onClick={() => setStep(id)} />)}
             </div>
           ))}
+          <div className="steps-out-link" onClick={() => onTab("output")}>
+            <div className="nm">
+              <b>输出与注音设置</b>
+              <small>{outputLinkSummary(val)}</small>
+            </div>
+            <span className="link">去「输出」→</span>
+          </div>
         </div>
         <div className="detail">
           <StepDetail id={step} ctx={ctx} />
@@ -236,14 +253,16 @@ function summary(id: StepId, val: (p: string) => unknown, langs: { code: string;
       const how = `${val("llm.grouped") ? " · 分组翻" : ""}${effort ? ` · 思考 ${effort}` : ""}`;
       return `${LLM_MODE[String(val("llm.mode") ?? "auto")]}${how}${val("llm.frames") ? " · 附画面" : ""}${val("llm.listen_audio") ? " · 听原声" : ""}`;
     }
-    case "annotate": {
-      const lays = (val("render.layouts") as Record<string, { layers?: { annotate?: { kind: string } }[] }>) ?? {};
-      const n = Object.values(lays).flatMap((l) => l.layers ?? []).filter((l) => l.annotate && l.annotate.kind !== "none").length;
-      return n ? `${n} 个图层有注音` : "没有图层加注音";
-    }
-    case "render": return `${((val("render.profiles") as { enabled?: boolean }[]) ?? []).filter((p) => p.enabled !== false).length} 个字幕文件`;
-    case "video": { const m = String(val("render.video.mode") ?? "off"); return m === "mux" ? "运行完自动封装 MKV" : m === "burn" ? "运行完自动压制硬字幕" : "不自动生成"; }
   }
+}
+
+function outputLinkSummary(val: (p: string) => unknown): string {
+  const files = ((val("render.profiles") as { enabled?: boolean }[]) ?? []).filter((p) => p.enabled !== false).length;
+  const lays = (val("render.layouts") as Record<string, { layers?: { annotate?: { kind: string } }[] }>) ?? {};
+  const ann = Object.values(lays).flatMap((l) => l.layers ?? []).filter((l) => l.annotate && l.annotate.kind !== "none").length;
+  const m = String(val("render.video.mode") ?? "off");
+  const v = m === "mux" ? " · 自动封装 MKV" : m === "burn" ? " · 自动压制硬字幕" : "";
+  return `${files} 个字幕文件${ann ? ` · ${ann} 层注音` : ""}${v}`;
 }
 
 function StepRow({ id, ctx, sel, onClick }: { id: StepId; ctx: StepCtx; sel: boolean; onClick: () => void }) {
@@ -258,7 +277,7 @@ function StepRow({ id, ctx, sel, onClick }: { id: StepId; ctx: StepCtx; sel: boo
     <div className={`step${sel ? " sel" : ""}${on === false ? " offs" : ""}`} onClick={onClick}>
       <span className={`dot ${ctx.episode && st ? DOT[st] ?? "na" : "na"}`} />
       <div className="nm">
-        <b>{STEP_NAME[id]}{["annotate", "render", "video"].includes(id) && <span className="dim"> ↗</span>}{redo && <span className="chip mini warn" title="下次运行一定重做">↻</span>}
+        <b>{STEP_NAME[id]}{redo && <span className="chip mini warn" title="下次运行一定重做">↻</span>}
           {ctx.episode && ctx.diffs(id).length > 0 && <span className="moddot" title={`和模板不一样：${ctx.diffs(id).length} 项`}>●</span>}</b>
         <small>{p && p.total > 0 ? `${p.label || "运行中"} ${pct(p)}%` : summary(id, ctx.val, s.langs)}</small>
       </div>
@@ -274,15 +293,13 @@ function StepDetail({ id, ctx }: { id: StepId; ctx: StepCtx }) {
     basic: () => <BasicStep ctx={ctx} />, subs: () => <SubsStep ctx={ctx} />, asr: () => <AsrStep ctx={ctx} />, ocr: () => <OcrStep ctx={ctx} />,
     ocr_refine: () => <RefineStep ctx={ctx} />, align: () => <Plain text="按语音识别的时间校准自带字幕的时间（广播字幕常整体偏移 1~2 秒）。没有可调的设置。" />,
     fuse: () => <><Plain text="把字幕、语音、画面字三路结果按时间合成一份：去重、分出台词和说明、补上字幕漏掉的话。没有可调的设置。" />{ctx.episode && <FuseStats />}</>,
-    organize: () => <OrganizeStep ctx={ctx} />, translate: () => <TranslateStep ctx={ctx} />, annotate: () => <JumpStep ctx={ctx} text="注音是按图层设的：在「输出」里选一个字幕文件，点开图层就能设注音（振假名、拼音……）。读音不对的写进「资料」里的读音词典。" />,
-    render: () => <JumpStep ctx={ctx} text="输出哪些字幕文件、每个文件里有哪些图层、用什么样式，都在「输出」里。" />,
-    video: () => <JumpStep ctx={ctx} text="封装 MKV、压制硬字幕，以及运行完要不要自动做，都在「输出」里。" />,
+    organize: () => <OrganizeStep ctx={ctx} />, translate: () => <TranslateStep ctx={ctx} />,
   };
   return (
     <div className="col">
       <StepHead id={id} ctx={ctx} />
       {body[id]()}
-      {ctx.episode && id !== "basic" && <LastRun stage={id === "video" ? String(ctx.val("render.video.mode")) : id} ctx={ctx} />}
+      {ctx.episode && id !== "basic" && <LastRun stage={id} ctx={ctx} />}
     </div>
   );
 }
@@ -317,10 +334,6 @@ function StepHead({ id, ctx }: { id: StepId; ctx: StepCtx }) {
 
 function Plain({ text }: { text: string }) {
   return <div className="card"><div className="hint">{text}</div></div>;
-}
-
-function JumpStep({ ctx, text }: { ctx: StepCtx; text: string }) {
-  return <div className="card"><div className="hint" style={{ marginBottom: 10 }}>{text}</div><button className="btn" onClick={() => ctx.onTab("output")}>去「输出」设置 →</button></div>;
 }
 
 function Adv({ children }: { children: ReactNode }) {
@@ -916,11 +929,12 @@ function FuseStats() {
   );
 }
 
-/** 这一步上次（或这一次正在跑）的日志 */
+/** 这一步上次（或这一次正在跑）的日志：平时默认折叠成一行（记忆展开状态），运行中或报错时自动展开 */
 function LastRun({ stage, ctx }: { stage: string; ctx: StepCtx }) {
   const s = useStore();
   const [saved, setSaved] = useState<string[] | null>(null);
   const [all, setAll] = useState(false);
+  const [userOpen, setUserOpen] = useState<boolean>(() => localStorage.getItem("nyasub.procLogOpen") === "1");
   const st = ctx.status(stage as StepId) || "";
   useEffect(() => {
     setSaved(null);
@@ -933,16 +947,36 @@ function LastRun({ stage, ctx }: { stage: string; ctx: StepCtx }) {
   const lines = live.length ? live : fresh ? [] : saved ?? [];
   const sec = ctx.seconds(stage);
   const job = s.summary?.job;
+  const hasErr = (st === "failed" && !!job?.error) || (s.summary?.failed?.stage === stage && !s.running);
+  const forceOpen = st === "running" || hasErr;
+  const isOpen = forceOpen || userOpen;
+  const lastLine = lines.length ? lines[lines.length - 1].trim() : "";
   return (
-    <div className="card">
-      <div className="row" style={{ marginBottom: 8 }}>
-        <h3 style={{ margin: 0 }}>{live.length || fresh ? "这一次运行" : "上次运行"}</h3>
-        {sec ? <span className="dim">{sec}s</span> : null}
-        <span className="sp" /><button className="btn sm ghost" onClick={() => setAll(true)}>全部日志</button>
+    <div className="card proc-log-card">
+      <div className="row proc-log-hd" onClick={() => {
+        if (forceOpen) return;
+        const next = !userOpen;
+        setUserOpen(next);
+        try { localStorage.setItem("nyasub.procLogOpen", next ? "1" : "0"); } catch { /* ignore */ }
+      }}>
+        <span className="dim">{isOpen ? "▾" : "▸"}</span>
+        <h3 style={{ margin: 0 }}>{live.length || fresh ? "这一次运行日志" : "上次运行日志"}</h3>
+        {sec ? <span className="chip mini">{sec}s</span> : null}
+        {!isOpen && (
+          <span className="dim proc-log-sub">
+            {saved === null && !live.length ? "加载中…" : lines.length ? `${lines.length} 行 · ${lastLine}` : "暂无日志 / 复用缓存"}
+          </span>
+        )}
+        <span className="sp" />
+        <button type="button" className="btn sm ghost" onClick={(e) => { e.stopPropagation(); setAll(true); }}>全部日志</button>
       </div>
-      {st === "failed" && job?.error ? <div className="run-err">{job.error}</div>
-        : s.summary?.failed?.stage === stage && !s.running && <div className="run-err" title={s.summary.failed.error ?? ""}>上次运行在这一步失败：{briefError(s.summary.failed.error)}</div>}
-      <LogView lines={lines} empty={st === "pending" ? "这一轮还没运行到这一步" : st === "running" ? "运行中…" : saved === null ? "加载中…" : "这一步还没有日志（还没运行过，或者直接复用了以前的结果）"} />
+      {isOpen && (
+        <div style={{ marginTop: 8 }}>
+          {st === "failed" && job?.error ? <div className="run-err">{job.error}</div>
+            : s.summary?.failed?.stage === stage && !s.running && <div className="run-err" title={s.summary.failed.error ?? ""}>上次运行在这一步失败：{briefError(s.summary.failed.error)}</div>}
+          <LogView lines={lines} empty={st === "pending" ? "这一轮还没运行到这一步" : st === "running" ? "运行中…" : saved === null ? "加载中…" : "这一步还没有日志（还没运行过，或者直接复用了以前的结果）"} />
+        </div>
+      )}
       {all && <AllLogs onClose={() => setAll(false)} />}
     </div>
   );
@@ -970,7 +1004,7 @@ export function AllLogs({ onClose }: { onClose: () => void }) {
   return createPortal(
     <div className="modal" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal-body log-dialog">
-        <div className="row" style={{ marginBottom: 10 }}><h3 style={{ margin: 0 }}>全部日志</h3><span className="dim">{s.logs.length ? "这一次运行" : "各步骤上次运行"}</span><span className="sp" /><button className="btn sm" onClick={onClose}>关闭</button></div>
+        <div className="row" style={{ marginBottom: 10 }}><h3 style={{ margin: 0 }}>全部日志</h3><span className="dim">{s.logs.length ? "这一次运行" : "各步骤上次运行"}</span><span className="sp" /><button type="button" className="modal-x" title="关闭（Esc）" onClick={onClose}>✕</button></div>
         <LogView lines={lines.length ? [...head, ...lines] : head} empty={saved === null && !s.logs.length ? "加载中…" : "（还没有运行过）"} />
       </div>
     </div>, document.body);

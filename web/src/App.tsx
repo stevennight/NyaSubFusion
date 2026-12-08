@@ -82,13 +82,18 @@ export default function App() {
           </>) : view === "ep" && s.summary ? (<>
             <a onClick={() => setView("library")}>库</a>
             {series && <><span>›</span><a onClick={() => openSeries(series)}>{series}</a></>}
-            <span>›</span><strong title={s.summary.video}>{s.summary.name}</strong>
+            <span>›</span><strong className="selectable" title={s.summary.video}>{s.summary.name}</strong>
           </>) : s.summary ? (
             <a className="back" title="回到正在做的这一集" onClick={() => setView("ep")}>← 回到「{s.summary.name}」</a>
           ) : null}
         </div>
         <div className="sp" />
-        {s.running && <span className="chip acc" style={{ cursor: "pointer" }} title="点击查看当前运行进度" onClick={() => setView("ep")}>● {runText}</span>}
+        {s.running && (
+          <>
+            <span className="chip acc" style={{ cursor: "pointer" }} title="点击查看当前运行进度" onClick={() => setView("ep")}>● {runText}</span>
+            <span className="top-sep" />
+          </>
+        )}
         <WindowControls />
       </header>
       <nav className="nav">

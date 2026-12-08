@@ -1,5 +1,5 @@
-// 打开的一集：页头（名字、语言、和模板的差别、运行条）+ 四个标签：处理 · 审校 · 输出 · 资料。
-import { useCallback, useEffect, useMemo, useState } from "react";
+// 打开的一集：单行紧凑工作顶栏（四个标签 + 语言/模板菜单/审校/Token 胶囊 + 运行按钮）。
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { DocProvider, type ConfigDoc } from "../doc";
 import { EditorPage } from "../pages/Editor";
@@ -23,6 +23,14 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
   const [template, setTemplate] = useState<TemplateInfo | null>(null);
   const [epoch, setEpoch] = useState(0);   // 设置在页面外面被换掉了（恢复成模板、回到上次运行时）：各页重新读
   const [dialog, setDialog] = useState<"template" | "preset" | "usage" | null>(null);
+  const [tplMenu, setTplMenu] = useState(false);
+  const tplBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!tplMenu) return;
+    const close = (e: MouseEvent) => { if (tplBox.current && !tplBox.current.contains(e.target as Node)) setTplMenu(false); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [tplMenu]);
   useEffect(() => {
     if (!s.pid || (s.summary?.probe_check !== "checking" && s.summary?.broadcast_check !== "checking")) return;
     const t = window.setInterval(() => { s.refreshSummary(); }, 3000);
@@ -73,33 +81,57 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
   ];
   return (
     <div className="ep">
-      <div className="ephead">
-        <h2 title={s.summary?.video}>{s.summary?.name ?? "加载中…"}</h2>
-        {d && <span className="chip">{langName(d.src, s.langs)} → {d.targets.map((t) => langName(t, s.langs)).join("、")}</span>}
-        {template?.kind && (
-          <span className="chip tpl click" title={`这一集的模板：${templateTitle(template)}。点开看差在哪、逐项恢复`} onClick={() => setDialog("template")}>
-            {nDiff ? `和模板不同 ${nDiff} 项` : "和模板一样"}</span>
-        )}
-        {template?.kind === "series" && <span className="link" onClick={() => onSeries(template.name!)}>改作品默认设置</span>}
-        <button className="btn sm ghost" title="把这一集的设置存成一个预设，以后新建项目可以选" onClick={() => setDialog("preset")}>存成预设…</button>
-        {s.summary?.probe_check === "checking" && (
-          <span className="chip warn" title="正在后台扫描延迟出现的广播字幕，不影响你浏览、配置或启动运行">正在探测内封字幕…</span>
-        )}
-        {d && d.cues.length > 0 && <span className={`chip ${todo ? "warn" : "ok"}`}>{todo ? `待审校 ${todo} / ${d.cues.length}` : "审校完成"}</span>}
-        {s.summary?.usage && (s.summary.usage.total.calls > 0 || s.summary.usage.total.cached > 0) && (
-          <span className="chip click" title="查看本集大模型 Token 用量与各步骤 / 各接口明细" onClick={() => setDialog("usage")}>
-            Token {fmtTok(s.summary.usage.total.total)}
-          </span>
-        )}
+      <div className="epbar">
+        <div className="tabs eptabs">
+          {TABS.map(([t, label, sub]) => (
+            <button type="button" key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{label}{sub && <small>{sub}</small>}</button>
+          ))}
+        </div>
+        <span className="epbar-sep" />
+        <div className="epmeta">
+          {d && <span className="chip">{langName(d.src, s.langs)} → {d.targets.map((t) => langName(t, s.langs)).join("、")}</span>}
+          <div className="tpl-drop" ref={tplBox}>
+            <button type="button" className="chip tpl click"
+                    title={template?.kind ? `这一集的模板：${templateTitle(template)}` : "保存为预设或管理模板"}
+                    onClick={() => setTplMenu((v) => !v)}>
+              {template?.kind ? (nDiff ? `和模板不同 ${nDiff} 项` : "和模板一样") : "预设"} ▾
+            </button>
+            {tplMenu && (
+              <div className="menu tpl-menu">
+                {template?.kind && (
+                  <button type="button" className="oi" onClick={() => { setTplMenu(false); setDialog("template"); }}>
+                    查看与模板的差异{nDiff ? `（${nDiff} 项）` : "（一致）"}…
+                  </button>
+                )}
+                {template?.kind === "series" && (
+                  <button type="button" className="oi" onClick={() => { setTplMenu(false); onSeries(template.name!); }}>
+                    修改「{template.name}」默认设置 →
+                  </button>
+                )}
+                <button type="button" className="oi" onClick={() => { setTplMenu(false); setDialog("preset"); }}>
+                  把这一集的设置存成新预设…
+                </button>
+              </div>
+            )}
+          </div>
+          {s.summary?.probe_check === "checking" && (
+            <span className="chip warn" title="正在后台扫描延迟出现的广播字幕，不影响你浏览、配置或启动运行">正在探测内封字幕…</span>
+          )}
+          {d && d.cues.length > 0 && (
+            <span className={`chip click ${todo ? "warn" : "ok"}`} title="切到「审校」标签页" onClick={() => setTab("review")}>
+              {todo ? `待审校 ${todo} / ${d.cues.length}` : "审校完成"}
+            </span>
+          )}
+          {s.summary?.usage && (s.summary.usage.total.calls > 0 || s.summary.usage.total.cached > 0) && (
+            <span className="chip click" title="查看本集大模型 Token 用量与各步骤 / 各接口明细" onClick={() => setDialog("usage")}>
+              Token {fmtTok(s.summary.usage.total.total)}
+            </span>
+          )}
+        </div>
         <span className="sp" />
-        <RunBar />
+        {tab !== "process" && <RunBar compact />}
       </div>
       <FailBanner />
-      <div className="tabs eptabs">
-        {TABS.map(([t, label, sub]) => (
-          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{label}{sub && <small>{sub}</small>}</button>
-        ))}
-      </div>
       <div className={`epbody${tab === "review" ? " fill" : ""}`}>
         <DocProvider doc={doc}>
           <PageGuard key={`${tab}:${epoch}`} onBack={() => setTab("process")}>
@@ -137,6 +169,8 @@ function fmtTok(n: number): string {
 }
 
 function UsageModal({ usage, onClose, onClear }: { usage: UsageStats; onClose: () => void; onClear: () => Promise<void> }) {
+  const [confirming, setConfirming] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const t = usage.total;
   const purposes = Object.entries(usage.by_purpose).sort((a, b) => b[1].total - a[1].total || b[1].calls - a[1].calls);
   const models = Object.entries(usage.by_model).sort((a, b) => b[1].total - a[1].total || b[1].calls - a[1].calls);
@@ -145,7 +179,7 @@ function UsageModal({ usage, onClose, onClear }: { usage: UsageStats; onClose: (
       <div className="row" style={{ marginBottom: 10 }}>
         <h3 style={{ margin: 0 }}>本集 Token 用量统计</h3>
         <span className="sp" />
-        <button className="btn sm ghost" onClick={onClear}>清空统计</button>
+        <button type="button" className="modal-x" title="关闭（Esc）" onClick={onClose}>✕</button>
       </div>
       <div className="row wrap" style={{ gap: 8, marginBottom: 12 }}>
         <span className="chip">合计 <b>{fmtTok(t.total)}</b></span>
@@ -200,9 +234,20 @@ function UsageModal({ usage, onClose, onClear }: { usage: UsageStats; onClose: (
           </table>
         </div>
       )}
-      <div className="hint">仅统计启用本功能后的新请求；命中 llm_cache 的请求不消耗配额，记在「缓存」列。</div>
-      <div className="row" style={{ marginTop: 12, justifyContent: "flex-end" }}>
-        <button className="btn pri" onClick={onClose}>关闭</button>
+      <div className="row wrap" style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--line)", gap: 8 }}>
+        <span className="hint" style={{ flex: 1, minWidth: 220 }}>仅统计启用本功能后的新请求；命中 llm_cache 的请求不消耗配额，记在「缓存」列。</span>
+        {confirming ? (
+          <div className="row" style={{ gap: 6 }}>
+            <span style={{ fontSize: 12, color: "var(--bad)" }}>确定清空本集统计？</span>
+            <button type="button" className="btn sm bad" disabled={clearing} onClick={async () => {
+              setClearing(true);
+              try { await onClear(); setConfirming(false); } finally { setClearing(false); }
+            }}>{clearing ? "清空中…" : "确认清空"}</button>
+            <button type="button" className="btn sm" disabled={clearing} onClick={() => setConfirming(false)}>取消</button>
+          </div>
+        ) : (
+          <button type="button" className="btn sm ghost dim-danger" onClick={() => setConfirming(true)}>清空统计…</button>
+        )}
       </div>
     </Modal>
   );
