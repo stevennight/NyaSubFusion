@@ -118,19 +118,39 @@ export const Player = forwardRef<PlayerHandle, {
   const applyRate = () => { const v = video.current; if (v) { v.defaultPlaybackRate = rate; v.playbackRate = rate; } };
   useEffect(applyRate, [rate, src]);
 
-  // 播放时用 requestAnimationFrame 更新时间（timeupdate 太稀疏）
+  // 播放时优先用 requestVideoFrameCallback 拿到当前真正呈现在屏幕上的视频帧时间（mediaTime），
+  // 消除连续播放时 video.currentTime 与画面合成帧的 1~3 帧偏差；不支持的环境回退到 requestAnimationFrame。
   useEffect(() => {
-    if (!playing) return;
-    let raf = 0;
-    const tick = () => {
-      const t = video.current?.currentTime ?? 0;
+    const v = video.current as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: DOMHighResTimeStamp, meta: { mediaTime?: number }) => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    }) | null;
+    if (!playing || !v) return;
+    let stop = false;
+    const sync = (t: number) => {
       setTime(t);
       onTime(t);
       if (s.pid) keepPos(s.pid, t);
+    };
+    if (typeof v.requestVideoFrameCallback === "function") {
+      let id = 0;
+      const onFrame = (_now: DOMHighResTimeStamp, meta: { mediaTime?: number }) => {
+        if (stop) return;
+        const t = typeof meta?.mediaTime === "number" && Number.isFinite(meta.mediaTime) ? meta.mediaTime : v.currentTime;
+        sync(t);
+        id = v.requestVideoFrameCallback!(onFrame);
+      };
+      id = v.requestVideoFrameCallback(onFrame);
+      return () => { stop = true; v.cancelVideoFrameCallback?.(id); };
+    }
+    let raf = 0;
+    const tick = () => {
+      if (stop) return;
+      sync(v.currentTime);
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => { stop = true; cancelAnimationFrame(raf); };
   }, [playing, onTime, s.pid]);
 
   const direct = src?.kind === "direct" || src?.kind === "mp4";

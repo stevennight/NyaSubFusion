@@ -349,3 +349,62 @@ def test_universal_tall_obstacle_and_fullscreen_credits_fallback():
     assert p["q1"]["margin_v"] <= 46 and (p["q1"].get("x") or 0) > px / 2
     # 2. q2 满屏无空槽时优雅回退默认底边（mv=46），不撞顶边
     assert p["q2"]["margin_v"] == 46 and p["q2"].get("an", 2) == 2
+
+
+def test_dual_track_extend_short_and_cross_track_trim(tmp_path):
+    """全局双轨时间边界：
+    1. 短纯声道台词（< min_duration）后紧跟 telop_bound 硬字幕台词时，_extend_short 不得跨过硬字幕起点；
+    2. 短纯声道台词后跟非主台词 info 说明标签时，仍可正常延长到 min_duration；
+    3. 跨轨顺序交替（bottom ↔ telop_bound）的 <=0.8s 尾影重叠被修剪，但不误伤真并发插话；
+    4. 用户手动改过时间的字幕（edits.apply 标记 manual_time）不被 _extend_short 静默拉长，SRT 导出也不再强行补 0.8s。"""
+    from nyasub.core import edits as edits_mod
+
+    cfg = config.Config()
+    prof = cfg.render.profiles[0]  # min_duration = 1.0
+    ocr_rects = {
+        "o1": {"id": "o1", "start": 10.6, "end": 14.0, "rect": [0.25, 0.86, 0.75, 0.96], "vertical": False},
+        "o2": {"id": "o2", "start": 20.0, "end": 23.0, "rect": [0.25, 0.86, 0.75, 0.96], "vertical": False},
+        "o3": {"id": "o3", "start": 30.0, "end": 34.0, "rect": [0.25, 0.86, 0.75, 0.96], "vertical": False},
+    }
+    raw_cues = [
+        # 场景 1：两条同时结束的短纯声道台词紧挨着后面的 telop_bound 硬字幕（o1 在 10.6 开始）
+        {"id": "q1a", "start": 10.0, "end": 10.55, "type": "dialogue", "onscreen": False, "sources": ["c1"],
+         "orig": {"lang": "ja", "text": "帰りたい？"}, "tr": {"zh-Hans": {"text": "想回去吗？"}}},
+        {"id": "q1b", "start": 10.1, "end": 10.55, "type": "dialogue", "onscreen": False, "sources": ["c2"],
+         "orig": {"lang": "ja", "text": "No."}, "tr": {"zh-Hans": {"text": "不想"}}},
+        {"id": "q2", "start": 10.6, "end": 14.0, "type": "dialogue", "onscreen": True, "sources": ["o1"],
+         "orig": {"lang": "ja", "text": "俺の人生はアメリカより…"}, "tr": {"zh-Hans": {"text": "我的人生比起在美国…"}}},
+        # 场景 2：bottom → telop_bound 存在 0.4s 尾音重叠，telop_bound → bottom 存在 0.3s 尾影重叠
+        {"id": "q3", "start": 18.0, "end": 20.4, "type": "dialogue", "onscreen": False, "sources": ["c3"],
+         "orig": {"lang": "ja", "text": "前の台詞"}, "tr": {"zh-Hans": {"text": "前一句"}}},
+        {"id": "q4", "start": 20.0, "end": 23.0, "type": "dialogue", "onscreen": True, "sources": ["o2"],
+         "orig": {"lang": "ja", "text": "硬字幕の台詞"}, "tr": {"zh-Hans": {"text": "硬字幕台词"}}},
+        {"id": "q5", "start": 22.7, "end": 25.0, "type": "dialogue", "onscreen": False, "sources": ["c5"],
+         "orig": {"lang": "ja", "text": "次の台詞"}, "tr": {"zh-Hans": {"text": "下一句"}}},
+        # 场景 3：短台词后仅跟 info 说明牌（非主台词流），应照常延长到 min_duration=1.0s
+        {"id": "q6", "start": 30.0, "end": 30.4, "type": "dialogue", "onscreen": False, "sources": ["c6"],
+         "orig": {"lang": "ja", "text": "はい"}, "tr": {"zh-Hans": {"text": "好的"}}},
+        {"id": "q7", "start": 30.5, "end": 34.0, "type": "info", "onscreen": True, "sources": ["o3"],
+         "rect": [0.10, 0.10, 0.30, 0.20],
+         "orig": {"lang": "ja", "text": "東京"}, "tr": {"zh-Hans": {"text": "东京"}}},
+        # 场景 4：用户手动把一条短字幕设为 40.0..40.45（后面无其他字幕）
+        {"id": "q8", "start": 40.0, "end": 41.0, "type": "dialogue", "onscreen": False, "sources": ["c8"],
+         "orig": {"lang": "ja", "text": "えっ"}, "tr": {"zh-Hans": {"text": "诶"}}},
+    ]
+    cues = edits_mod.apply(raw_cues, {"cues": {"q8": {"end": 40.45}}, "ops": []}, "ja")
+    items = layout.build(cues, prof, cfg, "ja", ocr_rects=ocr_rects)
+    by = {it["cue"]: it for it in items}
+
+    # 1. q1a / q1b 均被截停在 q2.start=10.6，绝不侵入 q2
+    assert by["q1a"]["end"] <= 10.6
+    assert by["q1b"]["end"] <= 10.6
+    # 2. q3→q4 与 q4→q5 跨轨短尾影均被修剪，无重叠
+    assert by["q3"]["end"] == 20.0
+    assert by["q4"]["end"] == 22.7
+    # 3. q6 不被 info 标签 q7 挡住，正常延长到 31.0
+    assert by["q6"]["end"] == 31.0
+    # 4. q8 手动改过结束时间：layout 与 SRT 均保持 40.45（所见即所得）
+    assert by["q8"]["end"] == 40.45
+    out_srt = tmp_path / "wysiwyg.srt"
+    srt.write(out_srt, [by["q8"]])
+    assert "00:00:40,000 --> 00:00:40,450" in out_srt.read_text(encoding="utf-8-sig")

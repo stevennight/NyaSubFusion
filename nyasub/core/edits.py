@@ -59,6 +59,8 @@ def _fields(cues, fields):
         for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override") + tuple(SEG_KEYS):
             if k in e:
                 c[k] = e[k]
+        if "start" in e or "end" in e or "parts" in e:
+            c["manual_time"] = True
         if "orig" in e:
             c["orig"]["text"] = e["orig"]
         for code, text in (e.get("tr") or {}).items():
@@ -98,6 +100,7 @@ def _split(cues, op):
         a, b = copy.deepcopy(c), copy.deepcopy(c)
         a["id"], b["id"] = c["id"] + "a", c["id"] + "b"
         a["end"] = b["start"] = op["at"]
+        a["manual_time"] = b["manual_time"] = True
         oa, ob = (op.get("orig") or [c["orig"]["text"], ""])[:2]
         a["orig"]["text"], b["orig"]["text"] = oa, ob
         for code, halves in (op.get("tr") or {}).items():
@@ -162,7 +165,8 @@ def _insert(cues, op, src_lang, fields=None):
     cue = {"id": cid, "start": op["start"], "end": op["end"], "type": op.get("type", "dialogue"),
            "sources": list(op.get("sources") or []), "onscreen": bool(op.get("onscreen")),
            "orig": {"lang": src_lang, "text": op.get("orig", "")},
-           "tr": {k: {"text": v} for k, v in (op.get("tr") or {}).items()}, "flags": ["manual"], "review": "todo"}
+           "tr": {k: {"text": v} for k, v in (op.get("tr") or {}).items()}, "flags": ["manual"], "review": "todo",
+           "manual_time": True}
     if op.get("rect"):  # 恢复的画面字：位置用它的框
         cue["rect"] = op["rect"]
     return cues + [cue]

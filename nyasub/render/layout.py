@@ -6,6 +6,8 @@
      "ass_layer": 0 | 1, "rect"?, "near"?, "pos"?, "align"?, "text_align"?, "vertical"?, "sources"}
 每一行是若干块 [(文字, 注音或 None)]；没有注音的行就是一块。
 """
+from bisect import bisect_left
+
 from .. import lang
 from ..core import segments
 from ..env import log
@@ -118,22 +120,32 @@ def _resolve_ocr_near(cue, ocr_rects, span=None):
     return max(rects, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
 
 
-def _trim_sequential_telops(items):
-    """同位置连续交替的硬字幕台词（淡出/OCR 尾影造成 <=0.8s 短重叠）：
-    把前一条的结束时间修剪到后一条开始，避免后一条被前一条的尾影顶到头顶。"""
-    telops = [it for it in items if it.get("telop_bound") and it.get("near")]
-    telops.sort(key=lambda x: (x["start"], x["end"]))
-    for i, a in enumerate(telops):
-        ra = a["near"]
-        for b in telops[i + 1:]:
+def _trim_sequential_speech(bottom, fixed):
+    """顺序交替的主台词流（纯声道 bottom 与绑定硬字幕的 telop_bound）在交界处的短尾影重叠（<=0.8s）：
+    - 同位置连续交替的 telop_bound ↔ telop_bound（淡出/OCR 尾影）：框重叠时把前一条结束修剪到后一条开始；
+    - 跨轨顺序交替的 bottom ↔ telop_bound（语音/软字幕尾音拖进硬字幕，或硬字幕尾影拖进纯声道）：
+      仅在首尾短重叠（<=0.8s）且后句起止均明显晚于前句时修剪前句结尾，不误伤真并发插话；
+    - 尊重用户手动改过时间的条目（manual_time=True 不被自动截断）。"""
+    speech = [(it, False) for it in bottom] + [(it, True) for it in fixed if it.get("telop_bound")]
+    speech.sort(key=lambda x: (x[0]["start"], x[0]["end"]))
+    for i, (a, a_telop) in enumerate(speech):
+        if a.get("manual_time"):
+            continue
+        ra = a.get("near") if a_telop else None
+        for b, b_telop in speech[i + 1:]:
             if b["start"] >= a["end"]:
                 break
-            rb = b["near"]
+            if not a_telop and not b_telop:
+                continue  # bottom ↔ bottom 已由 _resolve_overlaps 处理
             ov_t = min(a["end"], b["end"]) - max(a["start"], b["start"])
-            if 0 < ov_t <= 0.8 and b["start"] > a["start"] + 0.3 and b["end"] > a["end"] + 0.3:
-                if min(ra[2], rb[2]) > max(ra[0], rb[0]) and min(ra[3], rb[3]) > max(ra[1], rb[1]):
-                    a["end"] = b["start"]
-                    break
+            if not (0 < ov_t <= 0.8 and b["start"] > a["start"] + 0.3 and b["end"] > a["end"] + 0.3):
+                continue
+            if a_telop and b_telop:
+                rb = b.get("near")
+                if not (ra and rb and min(ra[2], rb[2]) > max(ra[0], rb[0]) and min(ra[3], rb[3]) > max(ra[1], rb[1])):
+                    continue
+            a["end"] = b["start"]
+            break
 
 
 def build(cues, profile, cfg, src_code, tokens=None, ocr_rects=None):
@@ -153,11 +165,10 @@ def build(cues, profile, cfg, src_code, tokens=None, ocr_rects=None):
         or m.get("align") is not None
     )
     fixed = [m for m in all_items if is_fixed(m)]
-    _trim_sequential_telops(fixed)
-    bottom = _extend_short(
-        _resolve_overlaps([m for m in all_items if not is_fixed(m)], merge=profile.simultaneous == "merge"),
-        profile.min_duration,
-    )
+    bottom = _resolve_overlaps([m for m in all_items if not is_fixed(m)], merge=profile.simultaneous == "merge")
+    _trim_sequential_speech(bottom, fixed)
+    telop_blockers = [m for m in fixed if m.get("telop_bound")]
+    bottom = _extend_short(bottom, profile.min_duration, blockers=telop_blockers)
     return bottom + fixed
 
 
@@ -387,6 +398,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
             "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
             "text": first_shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
             "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
+            "manual_time": bool(cue.get("manual_time")),
         }]
 
     # 主图层：第一个译文层（没有就第一个非转写层），决定怎么拆
@@ -456,6 +468,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
                 "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
                 "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
                 "sources": cue.get("sources", []), "onscreen": seg_on,
+                "manual_time": bool(cue.get("manual_time")),
             })
         t0 += d
     return out
@@ -527,12 +540,25 @@ def _resolve_overlaps(items, min_dur=0.6, merge=False):
     return out
 
 
-def _extend_short(items, min_dur):
-    """太短的字幕往后延长，但不盖到下一句。"""
-    for a, b in zip(items, items[1:] + [None]):
+def _extend_short(items, min_dur, blockers=()):
+    """太短的字幕往后延长，但不盖到下一句（含同为主台词流的画面绑定硬字幕 blockers），
+    且尊重用户手动调过的时间（manual_time=True 不再静默拉长，保证所见即所得）。"""
+    if not items or min_dur <= 0:
+        return items
+    starts = sorted(x["start"] for x in (*items, *blockers))
+    n = len(starts)
+    for a in items:
+        if a.get("manual_time"):
+            continue
         want = a["start"] + min_dur
-        if a["end"] < want:  # 只延长不缩短（和下一句同时显示的不能被截短）
-            a["end"] = round(max(a["end"], min(want, b["start"]) if b else want), 3)
+        if a["end"] >= want:
+            continue
+        # 找第一条在 a 结束之后（含紧邻）开始的主台词起点，避免把 a 延长跨进下一句
+        idx = bisect_left(starts, a["end"] - 1e-6)
+        while idx < n and starts[idx] <= a["start"] + 1e-6:
+            idx += 1
+        next_s = starts[idx] if idx < n else None
+        a["end"] = round(max(a["end"], min(want, next_s) if next_s is not None else want), 3)
     return items
 
 

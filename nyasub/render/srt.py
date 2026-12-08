@@ -25,6 +25,6 @@ def write(path, items):
         pl = it.get("placement") or ("near" if it.get("kind") == "info" else "bottom")
         if pl == "near" or (pl == "dock" and it.get("align") in (7, 8, 9)):
             text = "{\\an8}" + text
-        out.append(f"{n}\n{ts(it['start'])} --> {ts(max(it['end'], it['start'] + 0.8))}\n{text}\n")
+        out.append(f"{n}\n{ts(it['start'])} --> {ts(max(it['end'], it['start'] + 0.05))}\n{text}\n")
     with open(path, "w", encoding="utf-8-sig", newline="\n") as f:
         f.write("\n".join(out))
