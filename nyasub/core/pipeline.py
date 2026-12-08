@@ -60,12 +60,12 @@ DEFS = {
     "ocr_refine": StageDef(["ocr"], ["ocr.refine", "llm.vision_model", "llm.model"], version=5),  # v5：移动的字框里不算已经移出画面的块（框不再撑到画面边上）；模型的框扁得装不下那几个字（只框了「回せ回せ回せ」下面一条）时用本地的框；模型读出的字大半落在排除区（外扩一圈）里也排除、特写里把排除区涂黑（台标「新日本風土記 私の居場所」读偏了一点、或被截进大框的特写，混进了别的框）；v3：按整帧画面让模型自己读，再和本地对上；v4：也看本地找到位置但认不出字的地方（本地截图方式见 llm/refine_crop）
     # v2：截图里字没出全（渐入动画）时换一帧重新截图复核，不再把画面字截成半句
     "align": StageDef(["subs", "asr"], ["fusion.auto_sync"], version=3),  # v3：有逐字时间的语音段收到第一个 / 最后一个字上（段从块开头算起、拉长十几秒）；v2：语音段先修时间（asr.repair）
-    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=6),  # v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
+    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=7),  # v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
     # 整理：几路来源合并成一条条字幕（多来源合并、纠错字、分类、丢杂字），只出原文（以前是“翻译”的一部分，翻译 v5 时拆出来）
     # v2：不再顺带翻译（要看译文才能定的合并、分屏放到翻译那一步）；v3：同样的话前后说了两遍（时间错开）各成一条
     "organize": StageDef(["fuse"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
-                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=4),
-    # v4：大模型整行漏抄了的字幕补回原文（「水鳥が快適に生息できる環境が／守られていると」只抄了第一行）
+                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=5),
+    # v5：非纯 ASR 模式下也明确允许保留有意义的独白或背景歌词（标为 song）；v4：大模型整行漏抄了的字幕补回原文（「水鳥が快適に生息できる環境が／守られていると」只抄了第一行）
     "translate": StageDef(["organize"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
                                          "llm.chunk_seconds", "llm.chunk_max_items", "render.lang_options"], version=9),
     # v9：连接成分按目标语言的意群跨相邻屏安排，主要信息仍与原屏对应
@@ -915,7 +915,10 @@ class Run:
         events = [dict(e) for e in ocr_events]
         out = fuse(aligned["subs"], events, asr["segments"], self.cfg.fusion.model_dump(), lang.get(self.src),
                    info["duration"])
-        out["ocr_marks"] = {e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption") if e.get(k)} for e in events}
+        out["ocr_marks"] = {
+            e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption", "merged_into", "card_rect") if e.get(k)}
+            for e in events
+        }
         return out
 
     def _log_fuse(self, fused):
@@ -941,15 +944,18 @@ class Run:
         out = []
         for e in ocr_events:
             oid = e["id"]
-            r = cap(e).get("rect") or rects.get(oid, e["rect"])
+            mk = marks.get(oid) or {}
+            if mk.get("merged_into") and oid not in avoid_overrides and oid not in keep:
+                continue  # 已被 _group_layout_cards 并入主卡的子行：由主卡 card_rect 统一代表，不重复生成幽灵框
+            r = cap(e).get("rect") or rects.get(oid) or mk.get("card_rect") or e["rect"]
             if oid in avoid_overrides:
                 if not avoid_overrides[oid]:
                     continue
                 vert = False  # 手动强制避让时，即使是竖排框也纳入避让
-            elif oid in keep or marks.get(oid, {}).get("dup_of"):
+            elif oid in keep or mk.get("dup_of"):
                 vert = e.get("vertical")
             elif (e.get("kind") == "caption" and not e.get("vertical")
-                  and not e.get("dropped") and not marks.get(oid, {}).get("dropped") and not e.get("ruby_of")
+                  and not e.get("dropped") and not mk.get("dropped") and not e.get("ruby_of")
                   and r[3] >= 0.82 and (r[3] - r[1]) <= 0.28):
                 # 通用规则：VLM 确认为后期叠加字（caption）且位于底部字幕带（如片尾演职员表、新闻滚动条、底部预告），
                 # 即使未生成翻译字幕也自动避让；海报/招牌/杂讯（scene / None）及非底部未译字绝不纳入。

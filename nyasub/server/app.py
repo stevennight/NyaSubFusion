@@ -1572,12 +1572,22 @@ def create_app(token: str | None = None) -> FastAPI:
         edits = EditStore(run.proj).load()
         avoid_ov = edits.get("ocr_avoid") or {}
         avoiding = {b["id"] for b in boxes if b.get("id")}
-        # 振假名（并到了下面那条画面字上）：融合结果是旧的、还没标上的也标成丢弃
-        ocr = [dict(e,
-                    **({} if e["id"] in used else {**marks.get(e["id"], {}), **({"dropped": "ruby"} if e.get("ruby_of") else {})}),
-                    avoiding=e["id"] in avoiding,
-                    **({"avoid_override": avoid_ov[e["id"]]} if e["id"] in avoid_ov else {}))
-               for e in res.get("ocr_refine") or []]
+        # 振假名（并到了下面那条画面字上）与融合阶段并入主卡的子行：与 _hardsub_boxes 保持一致（主卡使用合并后 card_rect，子行不重复画框）
+        ocr = []
+        for e in res.get("ocr_refine") or []:
+            oid = e["id"]
+            mk = marks.get(oid) or {}
+            if mk.get("merged_into") and oid not in used and oid not in avoid_ov:
+                continue
+            item = dict(
+                e,
+                **({} if oid in used else {**mk, **({"dropped": "ruby"} if e.get("ruby_of") else {})}),
+                avoiding=oid in avoiding,
+                **({"avoid_override": avoid_ov[oid]} if oid in avoid_ov else {}),
+            )
+            if mk.get("card_rect"):
+                item["rect"] = mk["card_rect"]
+            ocr.append(item)
         return {
             "meta": res.get("probe"), "src": run.src, "targets": [lang.canonical(t) for t in run.cfg.project.targets],
             "aspect": aspect, "hardsub": boxes,

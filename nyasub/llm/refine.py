@@ -226,16 +226,22 @@ def _snap_t(e):
 
 
 def _moved(e):
-    """截图框比字大一圈以上：字在画面上挪过（镜头摇移、逐字出现）。"""
-    x0, y0, x1, y1 = e["rect"]
-    X0, Y0, X1, Y1 = e.get("crop_rect") or e["rect"]
-    return (X1 - X0) * (Y1 - Y0) > 1.5 * max(1e-6, (x1 - x0) * (y1 - y0))
+    """真正发生位置移动的字幕：标记为 moving，或框中心显著漂移（排除单帧噪点导致的高度虚大）。"""
+    if e.get("moving"):
+        return True
+    r = e["rect"]
+    c = e.get("crop_rect") or r
+    cx_r, cy_r = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+    cx_c, cy_c = (c[0] + c[2]) / 2, (c[1] + c[3]) / 2
+    return abs(cx_c - cx_r) > 0.08 or abs(cy_c - cy_r) > 0.08
 
 
 def box_at(e, t):
-    """这处字在 t 秒的画面上的框（0~1）。那一刻对不上（不在画面上、字或镜头在移动）返回 None。"""
+    """这处字在 t 秒的画面上的框（0~1）。静态字幕始终以多帧稳健的 rect 为准，避免单帧 snap_rect 噪点污染。"""
     if abs(t - _snap_t(e)) < 0.01:  # 截图那一帧
-        return e.get("snap_rect") or e.get("crop_rect") or e["rect"]
+        if e.get("moving"):
+            return e.get("snap_rect") or e.get("crop_rect") or e["rect"]
+        return e["rect"]
     if e.get("moving") or not (e["start"] <= t <= e["end"]) or _moved(e):
         return None  # 字挪过的话，别的时刻框不准
     return e["rect"]
@@ -257,11 +263,15 @@ def _moment_clear(e, b, m, todo):
 
 def plan_moments(todo):
     """给每处字定一个画面时刻：按截图时刻排，前面已有的时刻里它也在画面上（框对得上且同一位置没叠着另一条字）
-    就共用那一帧，否则用自己的截图时刻。返回 {时刻: [在这一刻复核的字]}。"""
+    就共用那一帧，否则用自己的截图时刻。渐显完成的字幕（snap_t 明显晚于 start）不复用早于 snap_t 的帧。
+    返回 {时刻: [在这一刻复核的字]}。"""
     moments = {}
     for e in sorted(todo, key=lambda e: (_snap_t(e), e["start"])):
+        st = e.get("snap_t")
+        late_reveal = st is not None and (st - e["start"]) >= 0.5
         t = next((m for m in moments
-                  if (b := box_at(e, m)) is not None and _moment_clear(e, b, m, todo)), None)
+                  if (not late_reveal or m >= st - 0.15)
+                  and (b := box_at(e, m)) is not None and _moment_clear(e, b, m, todo)), None)
         if t is None:
             t = _snap_t(e)
             moments[t] = []
@@ -347,13 +357,50 @@ def read_items(raw, regions):
     return out
 
 
+def _adjacent_line(a, b):
+    """两条本地静态画面字同向、同字号、空间紧邻对齐（用于 VLM 多行框轻微漂移时的图文联合归组）。"""
+    if bool(a.get("vertical")) != bool(b.get("vertical")):
+        return False
+    ra, rb = a["rect"], b["rect"]
+    if not a.get("vertical"):
+        ha, hb = ra[3] - ra[1], rb[3] - rb[1]
+        hmax = max(ha, hb, 0.015)
+        if abs(ha - hb) > 0.35 * hmax:
+            return False
+        ov_x = min(ra[2], rb[2]) - max(ra[0], rb[0])
+        min_w = min(ra[2] - ra[0], rb[2] - rb[0])
+        if min_w <= 0 or ov_x < 0.3 * min_w:
+            return False
+        vgap = max(ra[1], rb[1]) - min(ra[3], rb[3])
+        return -0.5 * min(ha, hb) <= vgap <= 0.8 * hmax
+    wa, wb = ra[2] - ra[0], rb[2] - rb[0]
+    wmax = max(wa, wb, 0.01)
+    if abs(wa - wb) > 0.35 * wmax:
+        return False
+    ov_y = min(ra[3], rb[3]) - max(ra[1], rb[1])
+    min_h = min(ra[3] - ra[1], rb[3] - rb[1])
+    if min_h <= 0 or ov_y < 0.3 * min_h:
+        return False
+    hgap = max(ra[0], rb[0]) - min(ra[2], rb[2])
+    return -0.5 * min(wa, wb) <= hgap <= 0.8 * wmax
+
+
+def _line_matches_vlm(local_text, vlm_lines):
+    """本地行文本是否精确命中 VLM 读出的多行中的某一行。"""
+    lt = norm(local_text)
+    if len(lt) < 2:
+        return False
+    return any(full_sim(lt, vl) >= 80 or (len(lt) >= 3 and sim(lt, vl) >= 85) for vl in vlm_lines if vl)
+
+
 def match_moment(items, visible, mine):
     """一帧上模型读出的字和本地的字按位置对上。
     visible：[(这一刻在画面上的本地字, 它这一刻的框)]（包括不在这一刻复核的，免得当成漏检）；mine：这一刻复核的字的 id。
     返回 (groups, misses)：groups = [(合成一条的本地字（第一条留下）, 对上的模型字)]（没对上模型字的组，模型字为空），
     misses = 和本地哪条都对不上的模型字。
     每块模型字按实际交集面积归属于真实文本（或已合并的同组多行），避免极小的振假名以 overlap=1.0 截胡主字幕；
-    几条一起出现的本地字都是和同一块模型字重叠最多（被切开的标题），合成一条。"""
+    几条一起出现的本地字都是和同一块模型字重叠最多（被切开的标题），合成一条；
+    VLM 多行框发生轻微偏移导致另一行本地字落单时，按“严格同生同灭 + 同向紧邻 + 行文本命中”做图文联合归组。"""
     hits = [[(overlap(it["box"], b), _iou(it["box"], b), e, b) for e, b in visible] for it in items]
     hits = [[x for x in h if x[0] >= MATCH] for h in hits]
     best = {}  # 本地字 id → ((overlap, iou), 模型字序号)
@@ -394,6 +441,31 @@ def match_moment(items, visible, mine):
         _, _, winner = max(by_owner.values(), key=lambda x: (x[0], x[1], x[2] is not None))
         if winner is not None:
             winner[1].append(it)
+    # 图文联合归组：VLM 多行块轻微偏移导致同行另一条本地字未命中任何 VLM 块（纯孤儿）时，
+    # 仅在“严格同生同灭（|Δstart|<=0.35s, |Δend|<=0.35s）+ 空间紧邻对齐 + 行文本命中 VLM 文本”全部成立时归入同组，
+    # 既避免 VLM 漂移框撑大第一行，又绝不误并逐行渐显或不同步的对话行。
+    absorbed = set()
+    for gi, g in enumerate(groups):
+        if gi in absorbed or not g[1]:
+            continue
+        vlm_lines = [norm(ln) for it in g[1] for ln in (it.get("text") or "").split("\n") if norm(ln)]
+        if len(vlm_lines) < 2:
+            continue
+        for gj, g2 in enumerate(groups):
+            if gj == gi or gj in absorbed or g2[1] or len(g2[0]) != 1:
+                continue
+            o = g2[0][0]
+            if o.get("prefiltered") or o.get("dropped") or o.get("moving"):
+                continue
+            if not all(not x.get("moving") and abs(o["start"] - x["start"]) <= 0.35 and abs(o["end"] - x["end"]) <= 0.35
+                       for x in g[0]):
+                continue
+            if not any(_adjacent_line(x, o) for x in g[0]):
+                continue
+            if _line_matches_vlm(o.get("text") or "", vlm_lines):
+                g[0].append(o)
+                absorbed.add(gj)
+    groups = [g for idx, g in enumerate(groups) if idx not in absorbed]
     return [(sorted(evs, key=lambda e: (e["start"], e["rect"][1])), its) for evs, its, _ in groups], misses
 
 
@@ -663,9 +735,32 @@ def _strip_earlier_lines(big, small):
     return True
 
 
+def _same_multiline_block(big, small):
+    """small 是否精确对应多行字幕 big 的某一整行且空间紧邻对齐（用于跨帧复核后 VLM 框略偏但实为同一多行块的去重/剥离）。"""
+    big_lines = [norm(l) for l in (big.get("text") or "").split("\n") if norm(l)]
+    st = norm(small.get("text") or "")
+    if len(big_lines) < 2 or not st or st not in big_lines:
+        return False
+    if bool(big.get("vertical")) != bool(small.get("vertical")):
+        return False
+    ra, rb = big["rect"], small["rect"]
+    if not big.get("vertical"):
+        line_h = max((ra[3] - ra[1]) / len(big_lines), rb[3] - rb[1], 0.02)
+        ov_x = min(ra[2], rb[2]) - max(ra[0], rb[0])
+        min_w = min(ra[2] - ra[0], rb[2] - rb[0])
+        vgap = max(ra[1], rb[1]) - min(ra[3], rb[3])
+        return min_w > 0 and ov_x >= 0.5 * min_w and vgap <= 0.5 * line_h
+    line_w = max((ra[2] - ra[0]) / len(big_lines), rb[2] - rb[0], 0.015)
+    ov_y = min(ra[3], rb[3]) - max(ra[1], rb[1])
+    min_h = min(ra[3] - ra[1], rb[3] - rb[1])
+    hgap = max(ra[0], rb[0]) - min(ra[2], rb[2])
+    return min_h > 0 and ov_y >= 0.5 * min_h and hgap <= 0.5 * line_w
+
+
 def fold_dups(events):
     """复核完同一块字还剩几条的，并成一条：本地切出的一小块在另一个画面时刻单独复核，模型读出整块、按整块重新找了时间，
-    就和本地认全的那条重复了；或者模型那一刻只读出标题的一个字。条件：框大半落在另一条里、时间大半重叠、字是它的一部分。
+    就和本地认全的那条重复了；或者模型那一刻只读出标题的一个字。条件：框大半落在另一条里（或精确命中多行字幕的某一整行且紧邻对齐）、
+    时间大半重叠、字是它的一部分。
     若 small 比 big 早出现 >= 0.4s 且恰好是 big 多行字幕里的整行（逐行渐显），则从 big 剥离该行而非吞并。
     返回被并掉的条数。"""
     keep, gone = sorted(events, key=lambda e: -_area(e["rect"])), set()
@@ -677,9 +772,10 @@ def fold_dups(events):
             if (small["id"] in gone or big.get("moving") or small.get("moving") or not norm(small["text"])
                     or (big.get("dropped") and not small.get("dropped"))  # 不把有用的并进杂讯里
                     or (big.get("unverified") and not small.get("unverified"))  # 不把已确认的并进未确认里
-                    or _covered(big["rect"], small["rect"]) < 0.8
                     or inter < 0.5 * min(big["end"] - big["start"], small["end"] - small["start"])
                     or norm(small["text"]) not in norm(big["text"])):
+                continue
+            if _covered(big["rect"], small["rect"]) < 0.8 and not _same_multiline_block(big, small):
                 continue
             if _strip_earlier_lines(big, small):
                 log(f"  {big['id']}：与早出现的 {small['id']}（{small['text'].replace(chr(10), ' / ')}）为逐行渐显，保留各自出现时间")

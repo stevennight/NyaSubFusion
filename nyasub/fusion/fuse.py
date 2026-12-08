@@ -226,10 +226,10 @@ def _latin(text):
 
 
 def _unrelated(speech, hit):
-    """同时只有画面字（没有广播字幕，也没有「♬〜」）、语音和画面字一个词都对不上（连两个字连续相同的都没有）、
+    """同时只有画面字（没有广播字幕）、语音和画面字一个词都对不上（连两个字连续相同的都没有）、
     去掉语气词还有至少 4 个字：是画面字之外的另一句话（片尾标题卡挂着十几秒，旁白说“ぜひご覧ください”），
     附到画面字上当参考就丢了，单独成条。
-    有广播字幕的地方，字幕没打的话是电视台有意不打的（音乐下的闲聊），照旧；英文的话配日文画面字
+    有广播字幕的地方，字幕没打的话是电视台有意不打的，照旧；英文的话配日文画面字
     （“Good night”和「グッドナイト」）是翻译关系、写法不同对不上，也照旧。"""
     c = _content(speech)
     texts = [x["text"] for x in hit]
@@ -463,6 +463,10 @@ def _group_layout_cards(ocr_events):
         head["lines"] = sum(e.get("lines") or 1 for e in members)
         head["score"] = round(sum(e.get("score", 1.0) for e in members) / len(members), 3)
         head["merged"] = [*(head.get("merged") or []), *[e["id"] for e in members[1:]]]
+        # 回写到原事件字典上，供 pipeline._fuse 写入 ocr_marks，闭合 _hardsub_boxes 与审校页画框的卡片几何契约
+        members[0]["card_rect"] = list(head["rect"])
+        for m in members[1:]:
+            m["merged_into"] = head["id"]
         out.append(head)
     out.sort(key=lambda e: (e["start"], e["rect"][1]))
     return out
@@ -558,9 +562,10 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
 
     # 2. 语音：没被覆盖的单独成条；重叠但对不上的作为参考附到那条上（否则会被当成另一句话翻译，叠在一起显示）
     sub_items = [dict(c, src="subs") for c in subs if not music_only(c["text"])]
-    # 只有音乐记号的字幕不要了，但还算“这段有字幕”：放音乐时语音识别出的歌声、杂音不单独成条（和以前一样）
-    music = [dict(c, src="subs") for c in subs if music_only(c["text"])]
-    text_items = sub_items + music + [o for o in ocr_items if o["src"] == "telop"]
+    # 只有音乐记号的字幕（「♬〜」）只从广播字幕里去掉，不再拿来屏蔽音频流（ASR）：
+    # 放音乐时的歌声歌词或漏打的对话正常放行，交由 organize 结合上下文判断去留。
+    n_music = len(subs) - len(sub_items)
+    text_items = sub_items + [o for o in ocr_items if o["src"] == "telop"]
     asr_items, n_hint = [], 0
     for a in asr:
         hit, txt = _concat(text_items, a["start"], a["end"], slack=0.5)
@@ -601,7 +606,7 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
             cue["rect"] = it["rect"]
         cues.append(cue)
     stats = {
-        "subs": len(subs), "subs_music": len(music), "ocr_total": len(ocr_all),
+        "subs": len(subs), "subs_music": n_music, "ocr_total": len(ocr_all),
         "ocr_logo": sum(1 for e in ocr_all if e.get("dropped") == "logo"),
         "ocr_junk": sum(1 for e in ocr_all if e.get("dropped") == "junk"),
         "ocr_scene": sum(1 for e in ocr_all if e.get("dropped") == "scene"),

@@ -420,15 +420,53 @@ def _hits_boxes(boxes, item, bx0, by0, w, h, pad_x=0, pad_y=0):
     ]
 
 
+def _col_align(an, text_align):
+    if text_align == "start":
+        return 1
+    if text_align == "center":
+        return 2
+    if text_align == "end":
+        return 3
+    return ((an - 1) % 3) + 1
+
+
+def _row_rects(rows, bx0, by0, w, col_align=2):
+    """按水平对齐方式（1=左 / 2=中 / 3=右）展开多行字幕每一行的真实矩形 [(rx0, ry0, rw, rh)]。"""
+    if not rows or len(rows) <= 1:
+        h = sum(r["height"] for r in rows) if rows else 0
+        return [(bx0, by0, w, h)]
+    out, y = [], by0
+    for r in rows:
+        rw, rh = r["width"] + 12, r["height"]
+        rx0 = bx0 if col_align == 1 else (bx0 + w - rw if col_align == 3 else bx0 + (w - rw) / 2)
+        out.append((rx0, y, rw, rh))
+        y += rh
+    return out
+
+
+def _hits_rows(boxes, item, rows, bx0, by0, w, h, col_align=2, pad_x=0, pad_y=0):
+    """按多行字幕每行的真实宽度做碰撞检测（单行退化为整块检测），避免短行左右空白误撞旁边人名条。"""
+    if not rows or len(rows) <= 1:
+        return _hits_boxes(boxes, item, bx0, by0, w, h, pad_x=pad_x, pad_y=pad_y)
+    hits, seen = [], set()
+    for rx0, ry0, rw, rh in _row_rects(rows, bx0, by0, w, col_align):
+        for b in _hits_boxes(boxes, item, rx0, ry0, rw, rh, pad_x=pad_x, pad_y=pad_y):
+            bid = id(b)
+            if bid not in seen:
+                seen.add(bid)
+                hits.append(b)
+    return hits
+
+
 def _clamp_box(bx0, by0, w, h, px, py, pad=8):
     return max(pad, min(px - w - pad, bx0)), max(pad, min(py - h - pad, by0))
 
 
-def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_telop=False):
+def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_telop=False, rows=None):
     """2D 自由槽位排布（画面附着层：info 说明 & telop 硬字幕台词）：
     - 竖排沿用 _info_spot 并强制画布安全钳制；
     - 横排 telop（硬字幕台词）：优先紧贴自己硬字幕正上方（居中硬字幕保持画面正中防晃动），其次同高度左右微挪避让角落人名条，再试下方/上方；
-    - 横排 info（说明字）：综合评估下、上、右、左四个紧贴槽位的剩余空间，并预判同时间底部台词占用区，不再按 cy<0.5 一刀切往上挤。"""
+    - 横排 info（说明字）：综合评估下、上、右、左四个紧贴槽位，碰撞时先尝试不离原字锚点的同高度微横移，再在局部邻域顺延 1~2 层，最后才兜底 AN8/AN2。"""
     if vertical:
         an, x, y, bx0, by0 = _info_spot(dict(it, rect=ref_rect), True, w, h, px, py, boxes)
         bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
@@ -438,13 +476,15 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
     rx0, ry0, rx1, ry1 = x0 * px, y0 * py, x1 * px, y1 * py
     rcx, rcy = (rx0 + rx1) / 2, (ry0 + ry1) / 2
     gap = 10
+    ta = it.get("text_align")
+    row_pad_x = 12 if (rows and len(rows) > 1) else 0
 
-    def valid(bx0, by0):
+    def valid(bx0, by0, an=2):
         if by0 < 8 or by0 + h > py - 8 or bx0 < 8 or bx0 + w > px - 8:
             return False
         if rx0 < bx0 + w and bx0 < rx1 and ry0 < by0 + h and by0 < ry1:
             return False
-        return not _hits_boxes(boxes, it, bx0, by0, w, h)
+        return not _hits_rows(boxes, it, rows, bx0, by0, w, h, col_align=_col_align(an, ta), pad_x=row_pad_x)
 
     over_b = [bs for bs in bottom_spans if min(it["end"], bs[1]) - max(it["start"], bs[0]) > 0.2]
     has_bottom_cue = bool(over_b)
@@ -467,14 +507,15 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
         bx0 = x if an % 3 == 1 else x - w / 2 if an % 3 == 2 else x - w
         by0 = y - h if an <= 3 else y - h / 2 if an <= 6 else y
         bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
-        if not valid(bx0, by0):
-            return
+        if not valid(bx0, by0, an):
+            return False
         extra = 0.0
         if not is_telop and has_bottom_cue and by0 + h > bottom_band_top - 8:
             if bx0 + w > px * 0.25 and bx0 < px * 0.75:
                 extra += 80.0
         dist_from_ref = abs((by0 + h / 2) - rcy)
         cands.append((pen + extra + dist_from_ref * 0.05, an, bx0, by0))
+        return True
 
     if is_telop:
         # 上半屏硬字幕优先贴下方，下半屏硬字幕优先贴正上方
@@ -483,7 +524,8 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
             add_cand(25, an_top, cx_pref, ry0 - gap)
         else:
             add_cand(0, an_top, cx_pref, ry0 - gap)
-            top_hits = _hits_boxes(boxes, it, cx_pref - w / 2, ry0 - gap - h, w, h)
+            top_hits = _hits_rows(boxes, it, rows, cx_pref - w / 2, ry0 - gap - h, w, h,
+                                  col_align=_col_align(an_top, ta), pad_x=row_pad_x)
             if top_hits:
                 for sx in (max(b["x1"] for b in top_hits) + 16 + w / 2, min(b["x0"] for b in top_hits) - 16 - w / 2):
                     if abs(sx - px / 2) <= px * 0.25:
@@ -492,7 +534,8 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
         if not cands:
             cur_y = ry0 - gap
             for _ in range(4):
-                hs = _hits_boxes(boxes, it, cx_pref - w / 2, cur_y - h, w, h)
+                hs = _hits_rows(boxes, it, rows, cx_pref - w / 2, cur_y - h, w, h,
+                                col_align=_col_align(an_top, ta), pad_x=row_pad_x)
                 if not hs:
                     add_cand(50, an_top, cx_pref, cur_y)
                     break
@@ -513,8 +556,36 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
             above_pen, below_pen, side_pen = 5, 25, (4 if three_tier else 20)
         add_cand(above_pen, an_top, cx_pref, ry0 - gap)
         add_cand(below_pen, an_bot, cx_pref, ry1 + gap)
+        # 局部梯度 1：上方/下方紧贴仅发生小幅横向擦碰时，在不脱离原字水平覆盖范围的前提下同高度微横移
+        for base_pen, an_try, y_try in ((above_pen, an_top, ry0 - gap), (below_pen, an_bot, ry1 + gap)):
+            bx_def = cx_pref if an_try % 3 == 1 else (cx_pref - w / 2 if an_try % 3 == 2 else cx_pref - w)
+            by_def = (y_try - h) if an_try <= 3 else y_try
+            bx_def, by_def = _clamp_box(bx_def, by_def, w, h, px, py)
+            hits = _hits_rows(boxes, it, rows, bx_def, by_def, w, h, col_align=_col_align(an_try, ta), pad_x=row_pad_x)
+            if hits:
+                for nbx in (min(b["x0"] for b in hits) - 12 - w, max(b["x1"] for b in hits) + 12):
+                    nbx_c, _ = _clamp_box(nbx, by_def, w, h, px, py)
+                    if nbx_c + w > rx0 + 16 and nbx_c < rx1 - 16:
+                        nx = nbx_c if an_try % 3 == 1 else (nbx_c + w / 2 if an_try % 3 == 2 else nbx_c + w)
+                        add_cand(base_pen + 12 + abs(nbx_c - bx_def) * 0.1, an_try, nx, y_try)
         add_cand(side_pen, 4, rx1 + 12, rcy)
         add_cand(side_pen, 6, rx0 - 12, rcy)
+        # 局部梯度 2：四边与微横移均受阻时，沿远离画面边缘的方向在局部邻域顺延 1~2 层（不侵入画面中部人脸带）
+        if not cands:
+            orig_in_mid = py * 0.25 <= rcy <= py * 0.65
+            step_up = rcy >= py * 0.5
+            an_step = an_top if step_up else an_bot
+            bx_step = cx_pref if an_step % 3 == 1 else (cx_pref - w / 2 if an_step % 3 == 2 else cx_pref - w)
+            bx_step, _ = _clamp_box(bx_step, 8, w, h, px, py)
+            cur_y = (ry0 - gap) if step_up else (ry1 + gap)
+            for _ in range(2):
+                by_try = (cur_y - h) if step_up else cur_y
+                hs = _hits_rows(boxes, it, rows, bx_step, by_try, w, h, col_align=_col_align(an_step, ta), pad_x=row_pad_x)
+                if not hs:
+                    if abs(by_try - ry0) <= py * 0.25 and (orig_in_mid or by_try + h <= py * 0.25 or by_try >= py * 0.65):
+                        add_cand(70, an_step, cx_pref, cur_y)
+                    break
+                cur_y = (min(b["top"] for b in hs) - gap) if step_up else (max(b["bottom"] for b in hs) + gap)
         add_cand(150, 8, px / 2, 24)
         add_cand(160, 2, px / 2, py - 24)
 
@@ -531,7 +602,7 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
     return an, int(round(x)), int(round(y)), bx0, by0
 
 
-def _slot_bottom(it, w, h, px, py, boxes, base=46):
+def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None):
     """2D 自由槽位排布（纯声道底部台词）：
     A. 默认底边 (mv=base)
     B. 障碍物下方空槽（微沉贴底 mv in [12..base]，充分利用画面字下方空位而不是盲目翻越）
@@ -541,7 +612,8 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46):
     cx0 = px / 2
     bx0_def = cx0 - w / 2
     by0_def = py - base - h
-    if not _hits_boxes(boxes, it, bx0_def, by0_def, w, h, pad_x=16, pad_y=0):
+    col_a = _col_align(2, it.get("text_align"))
+    if not _hits_rows(boxes, it, rows, bx0_def, by0_def, w, h, col_align=col_a, pad_x=16, pad_y=0):
         return 2, None, None, base, bx0_def, by0_def
 
     cands = []
@@ -549,7 +621,7 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46):
     def try_slot(bx0, by0, cost, explicit_x=False):
         if by0 < 12 or by0 + h > py - 12 or bx0 < 16 or bx0 + w > px - 16:
             return False
-        if _hits_boxes(boxes, it, bx0, by0, w, h, pad_x=16, pad_y=0):
+        if _hits_rows(boxes, it, rows, bx0, by0, w, h, col_align=col_a, pad_x=16, pad_y=0):
             return False
         mv = int(round(py - (by0 + h)))
         x = int(round(bx0 + w / 2)) if explicit_x else None
@@ -776,7 +848,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
         if ref_rect:  # 画面附着层：贴着原画面字框（info 说明或自动/手动绑定的 telop 硬字幕台词）
             an_s, x_s, y_s, bx0, by0 = _slot_near(
                 it, ref_rect, is_vertical(ref_rect, aspect), w, h, px, py, boxes, bottom_spans,
-                is_telop=bool(it.get("telop_bound")),
+                is_telop=bool(it.get("telop_bound")), rows=rows,
             )
             an, x, y = _apply_text_align(an_s, x_s, y_s, bx0, w, it.get("text_align"))
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
@@ -795,7 +867,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             continue
 
         # 纯声道底部台词：2D 自由槽位排布（默认底边 → 障碍物下方微沉 → 左右微挪 → 空闲缝隙/上方 → 顶边兜底）
-        an_b, x_b, y_b, mv, bx0, by0 = _slot_bottom(it, w, h, px, py, boxes, base=margin_v)
+        an_b, x_b, y_b, mv, bx0, by0 = _slot_bottom(it, w, h, px, py, boxes, base=margin_v, rows=rows)
         if x_b is not None:
             an_b, x_b, y_b = _apply_text_align(an_b, x_b, y_b, bx0, w, it.get("text_align"))
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,

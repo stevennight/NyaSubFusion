@@ -917,6 +917,10 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
   const aiBusy = alts === "loading" || heard === "loading";
   const [scaleDraft, setScaleDraft] = useState<number | null>(null);
   useEffect(() => { setScaleDraft(null); }, [cue.id, cue.style_override?.size_scale]);
+  const [maxRowsDraft, setMaxRowsDraft] = useState<string | null>(null);
+  useEffect(() => { setMaxRowsDraft(null); }, [cue.id, cue.style_override?.max_rows]);
+  const [outlineDraft, setOutlineDraft] = useState<string | null>(null);
+  useEffect(() => { setOutlineDraft(null); }, [cue.id, cue.style_override?.outline]);
   const [pop, setPop] = useState<{ wi: number; si: number; x: number; y: number; value: string } | null>(null);
   const ocrSrc: FusedItem["src"] = ["info", "name", "title"].includes(cue.type) ? "info" : "telop";
   const items: Record<string, FusedItem> = {
@@ -1140,6 +1144,32 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
             if (Math.abs(v - cur) < 0.001) return;
             setOv({ size_scale: v === 1 ? null : v }, `字号已调为 ${pct}%`);
           };
+          const commitMaxRows = (raw: string) => {
+            const s = raw.trim();
+            setMaxRowsDraft(null);
+            if (!s) {
+              if (ov.max_rows != null) setOv({ max_rows: null }, "列高已恢复自动");
+              return;
+            }
+            const n = Number(s);
+            if (!Number.isFinite(n)) return;
+            const v = Math.max(1, Math.min(40, Math.round(n)));
+            if (v === ov.max_rows) return;
+            setOv({ max_rows: v }, `单列字数上限已设为 ${v}`);
+          };
+          const commitOutline = (raw: string) => {
+            const s = raw.trim();
+            setOutlineDraft(null);
+            if (!s) {
+              if (ov.outline != null) setOv({ outline: null }, "描边已恢复默认");
+              return;
+            }
+            const n = Number(s);
+            if (!Number.isFinite(n)) return;
+            const v = Math.max(0, Math.min(10, Math.round(n * 2) / 2));
+            if (v === ov.outline) return;
+            setOv({ outline: v }, "描边已更改");
+          };
           return (
             <details className="style-ov">
               <summary>
@@ -1160,11 +1190,13 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
                   <span className="lbl">列高</span>
                   <div className="row" style={{ gap: 6 }}>
                     <input className="inp" type="number" min={3} max={40} placeholder="自动（按原竖条）"
-                           value={ov.max_rows ?? ""}
-                           title="竖排单列最多放几个字（调大可拉高单列，减少强行分列）"
-                           onChange={(e) => {
-                             const v = e.target.value ? Math.max(1, Math.min(40, Number(e.target.value))) : null;
-                             setOv({ max_rows: v }, v ? `单列字数上限已设为 ${v}` : "列高已恢复自动");
+                           value={maxRowsDraft ?? (ov.max_rows == null ? "" : String(ov.max_rows))}
+                           title="竖排单列最多放几个字（调大可拉高单列，减少强行分列；回车或失焦生效）"
+                           onChange={(e) => setMaxRowsDraft(e.target.value)}
+                           onBlur={(e) => commitMaxRows(e.target.value)}
+                           onKeyDown={(e) => {
+                             if (e.key === "Enter") { commitMaxRows((e.target as HTMLInputElement).value); (e.target as HTMLInputElement).blur(); }
+                             else if (e.key === "Escape") { setMaxRowsDraft(null); (e.target as HTMLInputElement).blur(); }
                            }} />
                   </div>
                 </>) : (<>
@@ -1193,8 +1225,13 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts,
                 <span className="lbl">描边</span>
                 <div className="row" style={{ gap: 6 }}>
                   <input className="inp" type="number" min={0} max={8} step={0.5} placeholder="默认"
-                         value={ov.outline ?? ""}
-                         onChange={(e) => setOv({ outline: e.target.value === "" ? null : Number(e.target.value) }, "描边已更改")} />
+                         value={outlineDraft ?? (ov.outline == null ? "" : String(ov.outline))}
+                         onChange={(e) => setOutlineDraft(e.target.value)}
+                         onBlur={(e) => commitOutline(e.target.value)}
+                         onKeyDown={(e) => {
+                           if (e.key === "Enter") { commitOutline((e.target as HTMLInputElement).value); (e.target as HTMLInputElement).blur(); }
+                           else if (e.key === "Escape") { setOutlineDraft(null); (e.target as HTMLInputElement).blur(); }
+                         }} />
                 </div>
                 <span className="lbl">字体</span>
                 <select className="inp" value={ov.font ?? ""}

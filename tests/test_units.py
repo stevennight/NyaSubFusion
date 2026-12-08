@@ -230,9 +230,9 @@ def test_fuse_joins_one_caption_split_in_two():
 
 def test_fuse_unrelated_speech_under_screen_text_stands_alone():
     """标题卡挂了十几秒，旁白同时说“ぜひご覧ください”，和卡上的字一个词都对不上：是另一句话，单独成条。
-    有广播字幕（含「♬〜」）的地方、英文的话配日文画面字、只是“うん”这种应答的，照旧附为参考。"""
+    有实际广播字幕的地方、英文的话配日文画面字、只是“うん”这种应答的，照旧附为参考。"""
     ja = lang.get("ja")
-    subs = [{"id": "c1", "start": 30.0, "end": 45.0, "text": "♬〜"}]
+    subs = [{"id": "c1", "start": 30.0, "end": 45.0, "text": "美味しい甘酒ができました。"}]
     ocr = [_ocr("o1", 0.0, 12.0, "毎週 水曜 夜７時３０分放送"),
            _ocr("o2", 20.0, 24.0, "とてもラッキーですね"),
            _ocr("o3", 30.0, 40.0, "自分たちが育てた米を原料にして作る甘酒"),
@@ -249,16 +249,17 @@ def test_fuse_unrelated_speech_under_screen_text_stands_alone():
 
 
 def test_fuse_drops_music_only_subs():
-    """只有「♬〜」的字幕不要（一挂十几秒，还会把并进来的片名拉长）；带歌词的留着；放音乐时语音认出的杂音照旧不单独成条。"""
+    """只有「♬〜」的广播字幕过滤掉（一挂十几秒，还会把并进来的片名拉长），但不再拿来屏蔽同时间段的 ASR（如背景歌词或漏打对话）；带歌词的广播字幕留着。"""
     from nyasub.fusion.fuse import music_only
 
     assert music_only("♬〜") and music_only("♪ ～") and not music_only("♬今夜 どろぶねで") and not music_only("（笑い声）")
     ja = lang.get("ja")
     subs = [{"id": "c1", "start": 1.0, "end": 16.0, "text": "♬〜"},
             {"id": "c2", "start": 20.0, "end": 23.0, "text": "♬今夜 どろぶねで"}]
-    asr = [{"id": "a1", "start": 3.0, "end": 9.0, "text": "あーあーあー"}]
+    asr = [{"id": "a1", "start": 3.0, "end": 9.0, "text": "a door marked nevermore,"}]
     out = fuse(subs, [], asr, FUSION, ja, 30)
-    assert [it["id"] for it in out["items"]] == ["c2"] and out["stats"]["subs_music"] == 1
+    assert [it["id"] for it in out["items"]] == ["a1", "c2"] and out["stats"]["subs_music"] == 1
+    assert out["items"][0]["src"] == "asr" and out["items"][0]["uncovered"] is True
 
 
 # ---------------- 翻译结果校验 ----------------

@@ -346,9 +346,13 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
     if not texts or all(ly.role == "transliteration" for _, ly, _, _, _ in texts):
         return []
 
-    # 生效属性：单条手动微调 > 版式设定 > 自动
+    # 生效属性：单条显式定位（pos > align > near）> 版式设定（dock / near / bottom）> 自动
+    cue_pos = _pos(cue)
+    explicit_near = _near(cue)
     cue_align = _align_opt(cue)
-    eff_align = cue_align if cue_align is not None else (lcfg.align if placement == "dock" else None)
+    eff_align = cue_align if cue_align is not None else (
+        lcfg.align if placement == "dock" and not explicit_near and not cue_pos else None
+    )
     cue_ta = _text_align_opt(cue)
     eff_ta = cue_ta or (lcfg.text_align if lcfg.text_align != "auto" else None)
     cue_v = _vertical_opt(cue)
@@ -360,9 +364,8 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
         eff_v = False
     else:
         eff_v = None
-    explicit_near = _near(cue)
     auto_telop_near = None
-    if placement != "near" and not explicit_near and not _pos(cue) and eff_align is None:
+    if placement != "near" and not explicit_near and not cue_pos and eff_align is None:
         auto_telop_near = _resolve_ocr_near(cue, ocr_rects)
     eff_near = explicit_near or (_rect(cue) if placement == "near" else auto_telop_near)
     telop_bound = bool(placement != "near" and (explicit_near or auto_telop_near))

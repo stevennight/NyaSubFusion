@@ -220,7 +220,7 @@ def _shift(a, b):
 
 class Track:
     __slots__ = ("id", "first", "last", "rects", "times", "obs", "vertical", "snapshot", "rect", "snap_len",
-                 "snap_rect", "snap_t", "v", "chg", "p_snap", "parent", "chg_exact", "exact_split")
+                 "snap_rect", "snap_t", "snaps", "v", "chg", "p_snap", "p_snaps", "parent", "chg_exact", "exact_split")
 
     def __init__(self, tid, t, d):
         self.id = tid
@@ -232,18 +232,21 @@ class Track:
         self.vertical = d["vertical"]
         self.snapshot = None
         self.snap_len = 0
-        self.snap_rect = None  # 截图那一帧里文字的框（逐字出现的字幕，最完整时的框比中位数的框宽）
+        self.snap_rect = None  # 截图那一帧里文字的框（滚动字幕 / 渐显字幕使用）
         self.snap_t = None
-        self.v = (0.0, 0.0)  # 移动速度（像素/秒），滚动字幕用来预测下一帧的位置
+        self.snaps = []        # [(path, n, rect, t, text, score)] 候选截图，轨迹收敛后按最终文本择优
+        self.v = (0.0, 0.0)    # 移动速度（像素/秒），滚动字幕用来预测下一帧的位置
         # 同一处的字换成了另一句（见 _other_line）：从第几次识别起换的；还说不准是换了一句还是认错了几帧时
         # 先记着，这期间截图记在 p_snap（(路径, 字数, 框, 时间)），换成另一句、稳定下来了再拆成两条（split）
         self.chg = None
         self.p_snap = None
+        self.p_snaps = []
         self.parent = None  # 从哪条轨迹拆出来的（拆完两条最后认定的字一样，说明是认错了一阵，再并回去）
         self.chg_exact = False
         self.exact_split = False
 
     def add(self, t, d):
+        prev_v = self.v
         dt = t - self.last
         if dt > 0:
             dx, dy = _shift(self.rect, d["rect"])
@@ -254,28 +257,55 @@ class Track:
         self.times.append(t)
         self.rect = d["rect"]
         self.obs.append((d["text"], d["score"]))
-        self._watch_change()
+        self._watch_change(prev_v)
 
-    def _watch_change(self):
+    def _is_static_step(self, pr, cr, prev_v):
+        """切换前为静止轨迹且字高未缩放（排除滚动字幕与缩放动画标题）。"""
+        ph = (pr[2] - pr[0]) if self.vertical else (pr[3] - pr[1])
+        ch = (cr[2] - cr[0]) if self.vertical else (cr[3] - cr[1])
+        if ph <= 0 or abs(ch - ph) > 0.25 * ph:
+            return False
+        return math.hypot(prev_v[0], prev_v[1]) < 0.8 * ph
+
+    def _watch_change(self, prev_v=(0.0, 0.0)):
         txt = norm(self.obs[-1][0])
         if self.chg is None:
             if len(self.obs) >= 2:
-                prev = norm(self.obs[-2][0])
+                prev_raw, cur_raw = self.obs[-2][0], self.obs[-1][0]
+                prev = norm(prev_raw)
+                pr, cr = self.rects[-2], self.rects[-1]
                 # 前面多出了字（「寒いです」→「めちゃめちゃ寒いです」）：原来那句已经稳定显示了一阵才算换了一句，
                 # 只认了一两帧的多半是开头几个字没认出来
                 if _other_line(prev, txt) or (_grew_in_front(prev, txt) and self._held(len(self.obs) - 2) >= CHANGE_SECONDS):
-                    self.chg, self.p_snap, self.chg_exact = len(self.obs) - 1, None, False
+                    self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], False
                 elif (prev and txt and prev != txt and prev not in txt and txt not in prev
                       and self.obs[-1][1] >= SHORT_SCORE and self._held_exact(len(self.obs) - 2) >= CHANGE_SECONDS):
                     # 只差 1 个字、但原字已稳定显示且新字连续高置信出现（如「7月15日」→「7月16日」、「午前」→「午後」）：也按换句观察
-                    self.chg, self.p_snap, self.chg_exact = len(self.obs) - 1, None, True
+                    self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], True
+                elif (prev and txt and prev != txt and self.obs[-1][1] >= SHORT_SCORE
+                      and self._held_exact(len(self.obs) - 2) >= CHANGE_SECONDS and self._is_static_step(pr, cr, prev_v)):
+                    ph = (pr[2] - pr[0]) if self.vertical else (pr[3] - pr[1])
+                    # 1) 静态居中换句扩长（「いやだ」→「いやだって？」）：起始边沿逆阅读方向明显回退，区别于左边缘锚定的逐字渐显
+                    back_shift = (cr[1] < pr[1] - 0.4 * ph) if self.vertical else (cr[0] < pr[0] - 0.4 * ph)
+                    if len(txt) > len(prev) and txt.startswith(prev) and back_shift:
+                        self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], True
+                    # 2) 静态换句变短（「それは大砲だよ」→「大砲？」）：渐显只增不减；排除单侧原地遮挡残缺
+                    elif len(prev) - len(txt) >= 2 and txt in prev:
+                        mid_sub = not prev.startswith(txt) and not prev.endswith(txt)
+                        punct_chg = _end_punct(prev_raw) != _end_punct(cur_raw)
+                        both_in = ((cr[1] > pr[1] + 0.3 * ph and cr[3] < pr[3] - 0.3 * ph) if self.vertical
+                                   else (cr[0] > pr[0] + 0.3 * ph and cr[2] < pr[2] - 0.3 * ph))
+                        if mid_sub or punct_chg or both_in:
+                            self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], True
             return
         if self.chg_exact:
             if txt == norm(self.obs[self.chg][0]) and self.obs[-1][1] >= SHORT_SCORE:
                 return
-            if txt == norm(self.obs[self.chg - 1][0]) and self.p_snap and self.p_snap[1] > self.snap_len:
-                self.snapshot, self.snap_len, self.snap_rect, self.snap_t = self.p_snap
-            self.chg, self.p_snap, self.chg_exact = None, None, False
+            if txt == norm(self.obs[self.chg - 1][0]):
+                if self.p_snap and self.p_snap[1] > self.snap_len:
+                    self.snapshot, self.snap_len, self.snap_rect, self.snap_t = self.p_snap
+                self.snaps.extend(self.p_snaps)
+            self.chg, self.p_snap, self.p_snaps, self.chg_exact = None, None, [], False
             return
         if not _changed(norm(self.obs[self.chg][0]), txt):
             return  # 还是换上来的那一句
@@ -283,9 +313,10 @@ class Track:
             # 又回到原来那句：刚才是认错 / 闪了一下，不拆；那几帧里更完整的截图照样能用
             if self.p_snap and self.p_snap[1] > self.snap_len:
                 self.snapshot, self.snap_len, self.snap_rect, self.snap_t = self.p_snap
-            self.chg, self.p_snap, self.chg_exact = None, None, False
+            self.snaps.extend(self.p_snaps)
+            self.chg, self.p_snap, self.p_snaps, self.chg_exact = None, None, [], False
         else:  # 又换成了第三句：从这里重新算
-            self.chg, self.p_snap, self.chg_exact = len(self.obs) - 1, None, False
+            self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], False
 
     def _held(self, i):
         """第 i 次认出的那句（认错一个字的也算）已经连着显示了多久。"""
@@ -310,11 +341,16 @@ class Track:
             cur = self.snap_len if self.snapshot else None
         return cur is None or (n > cur and score >= 0.8)
 
-    def set_snapshot(self, path, n, rect, t):
+    def set_snapshot(self, path, n, rect, t, txt=None, score=None):
+        obs_txt = self.obs[-1][0] if txt is None else txt
+        obs_sc = self.obs[-1][1] if score is None else score
+        rec = (path, n, rect, t, obs_txt, obs_sc)
         if self.chg is not None:
             self.p_snap = (path, n, rect, t)
+            self.p_snaps.append(rec)
         else:
             self.snapshot, self.snap_len, self.snap_rect, self.snap_t = path, n, rect, t
+            self.snaps.append(rec)
 
     def split(self, need, tid):
         """换上来的另一句已经稳定出现了 need 次：从换的地方拆成两条，返回新的那条（后一句）；还不到时返回 None。"""
@@ -327,11 +363,12 @@ class Track:
         new.last, new.rect, new.v = new.times[-1], new.rects[-1], self.v
         if self.p_snap:
             new.snapshot, new.snap_len, new.snap_rect, new.snap_t = self.p_snap
+        new.snaps = list(self.p_snaps)
         new.parent = self
         new.exact_split = self.chg_exact
         self.times, self.rects, self.obs = self.times[:k], self.rects[:k], self.obs[:k]
         self.last, self.rect = self.times[-1], self.rects[-1]
-        self.chg, self.p_snap, self.chg_exact = None, None, False
+        self.chg, self.p_snap, self.p_snaps, self.chg_exact = None, None, [], False
         return new
 
     def predict(self, t):
@@ -354,19 +391,84 @@ class Track:
             self.v = o.v
         if o.snapshot and (self.snapshot is None or o.snap_len > self.snap_len):
             self.snapshot, self.snap_len, self.snap_rect, self.snap_t = o.snapshot, o.snap_len, o.snap_rect, o.snap_t
+        self.snaps.extend(o.snaps)
 
     def best_text(self):
-        # 同一文字出现越多、越长、置信度越高越优先（避免取到渐入时的半截文字）
+        # 同一文字出现越多、越长、置信度越高越优先；若存在持续稳定的更长超串（同行渐显完整句），优先采用完整句，
+        # 但淘汰仅闪现 1~2 帧的单帧背景噪点拼接
         weight = defaultdict(float)
-        for txt, s in self.obs:
-            weight[txt] += s * max(1, len(norm(txt)))
-        return max(weight.items(), key=lambda kv: kv[1])[0]
+        stats = {}  # norm_txt -> [count, sum_score, first_t, last_t, best_raw_weight, best_raw]
+        for (txt, s), t in zip(self.obs, self.times):
+            nt = norm(txt)
+            w = s * max(1, len(nt))
+            weight[txt] += w
+            st = stats.get(nt)
+            if st is None:
+                stats[nt] = [1, s, t, t, weight[txt], txt]
+            else:
+                st[0] += 1
+                st[1] += s
+                if t < st[2]:
+                    st[2] = t
+                if t > st[3]:
+                    st[3] = t
+                if weight[txt] >= st[4]:
+                    st[4], st[5] = weight[txt], txt
+        winner = max(weight.items(), key=lambda kv: kv[1])[0]
+        nw = norm(winner)
+        if not nw:
+            return winner
+        # 渐显完整形态：包含投票冠军、严格更长、至少连续/累计出现 3 帧、跨度 >= 0.4s、均分 >= 0.85
+        supers = [
+            (len(nt), st[4], st[5]) for nt, st in stats.items()
+            if len(nt) > len(nw) and nw in nt and st[0] >= 3 and (st[3] - st[2]) >= 0.4 - 1e-6 and (st[1] / st[0]) >= 0.85
+        ]
+        if supers:
+            return max(supers, key=lambda x: (x[0], x[1]))[2]
+        return winner
 
-    def median_rect(self):
-        return tuple(statistics.median(r[i] for r in self.rects) for i in range(4))
+    def median_rect(self, text=None):
+        """按收敛后的最终文本筛出对应帧段求中位数框，避免渐显前半段或单帧背景噪点拉偏几何框。"""
+        rects = self.rects
+        if len(rects) >= 3 and len(self.obs) == len(rects):
+            target = norm(self.best_text() if text is None else text)
+            if target:
+                matched = [r for r, (txt, _) in zip(rects, self.obs) if fuzz.ratio(norm(txt), target) >= 85]
+                if len(matched) >= 2:
+                    rects = matched
+        return tuple(statistics.median(r[i] for r in rects) for i in range(4))
+
+    def converged_snapshot(self, text, mr):
+        """为静态轨迹挑选与最终文本一致、且字高未发生单帧畸变的代表截图；返回 (path, snap_rect, snap_t)。"""
+        target = norm(text)
+        mr_h = (mr[2] - mr[0]) if self.vertical else (mr[3] - mr[1])
+        cands = []
+        for path, n, r, t, txt, sc in self.snaps:
+            if not path:
+                continue
+            rh = (r[2] - r[0]) if self.vertical else (r[3] - r[1])
+            if mr_h > 0 and rh > 1.35 * mr_h:
+                continue
+            cands.append((fuzz.ratio(norm(txt), target) if target else 100.0, sc, n, t, path, r))
+        good = [c for c in cands if c[0] >= 85]
+        if good:
+            best = max(good, key=lambda x: (x[0], x[2], x[1], x[3]))
+            return best[4], best[5], best[3]
+        # 没有匹配的干净截图时，保留原截图路径但几何框以多帧中位数为准，snap_t 落在最终文本帧段内
+        t_fallback = self.snap_t
+        if target and len(self.obs) == len(self.times):
+            hit_t = [t for t, (txt, _) in zip(self.times, self.obs) if fuzz.ratio(norm(txt), target) >= 85]
+            if hit_t and (t_fallback is None or t_fallback < hit_t[0] - 0.1 or t_fallback > hit_t[-1] + 0.1):
+                t_fallback = hit_t[len(hit_t) // 2]
+        return self.snapshot, mr, t_fallback
 
     def score(self):
         return sum(s for _, s in self.obs) / len(self.obs)
+
+
+def _end_punct(s):
+    s = (s or "").strip()
+    return s[-1] if s and s[-1] in "?？!！" else ""
 
 
 def _other_line(a, b):
@@ -1181,11 +1283,17 @@ def _compose(members, W, H):
         ref = latest["tr"].snap_t if latest["tr"].snap_t is not None else latest["tr"].last
         clip = lambda r: (min(max(r[0], 0.0), W), min(max(r[1], 0.0), H), min(max(r[2], 0.0), W), min(max(r[3], 0.0), H))
         members = [dict(m, rect=clip(m["tr"].rect_at(ref))) for m in members]
+        snap_path = latest["tr"].snapshot
+        snap_t = latest["tr"].snap_t
     else:
+        conv = [m["tr"].converged_snapshot(m["text"], m["rect"]) for m in members]
+        for m, (sp, sr, st) in zip(members, conv):
+            m["_conv_snap"] = (sp, sr, st)
         smax = max(m["start"] for m in members)
         emin = min(m["end"] for m in members)
-        in_common = [m for m in members if m["tr"].snap_t is not None and smax <= m["tr"].snap_t <= emin]
+        in_common = [m for m in members if m["_conv_snap"][2] is not None and smax <= m["_conv_snap"][2] <= emin]
         latest = max(in_common or members, key=lambda m: m["start"])
+        snap_path, _, snap_t = latest["_conv_snap"]
     vertical = members[0]["vertical"]
     text, n_lines, members = compose_text(members, vertical=vertical)
     x0 = min(m["rect"][0] for m in members) / W
@@ -1193,16 +1301,9 @@ def _compose(members, W, H):
     x1 = max(m["rect"][2] for m in members) / W
     y1 = max(m["rect"][3] for m in members) / H
     rect = [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
-    snaps = [m["rect"] for m in members]
-    if not moving:
-        snaps += [m["tr"].snap_rect for m in members if m["tr"].snap_rect]
-    crop_rect = [round(min(r[0] for r in snaps) / W, 4), round(min(r[1] for r in snaps) / H, 4),
-                 round(max(r[2] for r in snaps) / W, 4), round(max(r[3] for r in snaps) / H, 4)]
-    # 截图那一帧里字的位置（视觉复核时在整帧画面上框出来）：截图就是这一帧，同一帧截到的用那一帧的框
-    ref_t = latest["tr"].snap_t
-    at = [m["rect"] if moving or m["tr"].snap_t != ref_t or not m["tr"].snap_rect else m["tr"].snap_rect for m in members]
-    snap_rect = [round(min(r[0] for r in at) / W, 4), round(min(r[1] for r in at) / H, 4),
-                 round(max(r[2] for r in at) / W, 4), round(max(r[3] for r in at) / H, 4)]
+    # 静态轨迹的 rect 已按收敛文本帧段求中位数，不再把单帧背景噪点撑大的 snap_rect 混进 crop_rect
+    crop_rect = list(rect)
+    snap_rect = list(rect)
     return {
         "start": round(min(m["start"] for m in members), 3),
         "end": round(max(m["end"] for m in members), 3),
@@ -1212,9 +1313,9 @@ def _compose(members, W, H):
         "lines": n_lines,
         "zone": _zone(rect, vertical),
         "score": round(sum(m["tr"].score() for m in members) / len(members), 3),
-        "_snapshot": latest["tr"].snapshot,
+        "_snapshot": snap_path,
         "crop_rect": crop_rect,
-        "snap_t": latest["tr"].snap_t,
+        "snap_t": snap_t,
         "snap_rect": snap_rect,
         # 并进来的每块字各自的框和文字：旁边招牌上的字被并进来、后来清理掉时，框只算留下的那几块
         "pieces": [[round(m["rect"][0] / W, 4), round(m["rect"][1] / H, 4), round(m["rect"][2] / W, 4),
@@ -1341,7 +1442,9 @@ def _ruby_line(r, line, vertical, aspect):
     if not (0.25 * lh <= rh <= 0.7 * lh):
         return None
     gap = (r[0] - line[2]) if vertical else (line[1] - r[3])  # 竖排：注音在这一列右边
-    if not -0.4 * rh <= gap <= 0.8 * rh:
+    r_mid = (r[0] + r[2]) / 2 if vertical else (r[1] + r[3]) / 2
+    on_side = (r_mid > line[2]) if vertical else (r_mid < line[1])
+    if not (-0.6 * rh <= gap <= 0.8 * rh and (gap >= -0.4 * rh or on_side)):
         return None
     # 沿着行的方向：注音的中心在这一行里，两头最多出去大约一个字
     lw = lh * (aspect if vertical else 1 / aspect)  # 一个字的宽度换成沿行方向的坐标

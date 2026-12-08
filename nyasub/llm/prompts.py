@@ -103,7 +103,7 @@ def chunk_system(src, tgt, context: str, tgt_opts: dict, synopsis: str = "",
         "5. 语音识别条目是本集唯一主来源：正常台词、独白、外语短句和歌词都应保留成 cue；"
         "只把明显的纯噪音、无意义单字拟声、或确凿的识别幻觉放进 drop，不要因为语句略生硬或夹杂外语就轻易丢弃。"
         if asr_only else
-        "5. 语音识别条目：确实有意义、而且画面和字幕里都没有的台词，单独成一条 cue；与前后字幕重复、听错、噪音、无意义的，放进 drop。"
+        "5. 语音识别条目：确实有意义、而且画面和字幕里都没有的台词、独白或歌词（歌曲标为 song），单独成一条 cue；与前后字幕重复、听错、噪音、无意义的，放进 drop。"
     )
     return f"""你是资深{src.name}→{tgt.name}影视字幕译者兼校对。背景资料：
 {_background(context, synopsis)}
@@ -268,7 +268,7 @@ def organize_system(src, context: str, synopsis: str = "",
         "5. 语音识别条目是本集唯一主来源：正常台词、独白、外语短句和歌词都应保留成 cue；"
         "只把明显的纯噪音、无意义单字拟声、或确凿的识别幻觉放进 drop，不要因为语句略生硬或夹杂外语就轻易丢弃。"
         if asr_only else
-        "5. 语音识别条目：确实有意义、而且画面和字幕里都没有的台词，单独成一条 cue；与前后字幕重复、听错、噪音、无意义的，放进 drop。"
+        "5. 语音识别条目：确实有意义、而且画面和字幕里都没有的台词、独白或歌词（歌曲标为 song），单独成一条 cue；与前后字幕重复、听错、噪音、无意义的，放进 drop。"
     )
     return f"""你是资深{src.name}影视字幕编辑。背景资料：
 {_background(context, synopsis)}
