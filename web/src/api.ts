@@ -1,20 +1,40 @@
 // 内核接口客户端。开发时由 Vite 代理到本地服务，打包后同源访问。
-import type { MediaInfo, Queued, UsageStats } from "./types";
+import type { MediaInfo, OpRequestOpts, Queued, UsageStats } from "./types";
 import type { Cfg, CliModel, ConfigState, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, SongIdentifyResult, SongItem, SongLookupResult, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary } from "./types";
 
 const params = new URLSearchParams(location.search);
 // 桌面壳会注入 token；浏览器里调试时可以写在地址栏 ?token=
 export const TOKEN: string = (window as unknown as { __NYASUB_TOKEN__?: string }).__NYASUB_TOKEN__ ?? params.get("token") ?? "";
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    headers: { "content-type": "application/json", ...(TOKEN ? { "x-nyasub-token": TOKEN } : {}), ...(init?.headers ?? {}) },
-  });
+export class OpCancelledError extends Error {
+  constructor(msg = "已取消") { super(msg); this.name = "OpCancelledError"; }
+}
+export const isCancelledError = (e: unknown) =>
+  e instanceof OpCancelledError || (e instanceof Error && (e.name === "AbortError" || e.message === "已取消"));
+
+async function call<T>(path: string, init?: RequestInit, op?: OpRequestOpts): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      signal: op?.signal ?? init?.signal,
+      headers: {
+        "content-type": "application/json",
+        ...(TOKEN ? { "x-nyasub-token": TOKEN } : {}),
+        ...(op?.opId ? { "x-nyasub-op": op.opId } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") throw new OpCancelledError();
+    throw e;
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail ?? detail; } catch { /* 不是 JSON */ }
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const msg = typeof detail === "string" ? detail : JSON.stringify(detail);
+    if (res.status === 499) throw new OpCancelledError(msg || "已取消");
+    throw new Error(msg || `请求失败（HTTP ${res.status}）`);
   }
   return res.json() as Promise<T>;
 }
@@ -27,7 +47,7 @@ export const api = {
   projects: () => call<ProjectEntry[]>("/api/projects"),
   forget: (pid: string) => call<ProjectEntry[]>(`/api/projects/${pid}`, { method: "DELETE" }),
   reveal: (pid: string) => call<{ ok: boolean }>(`/api/projects/${pid}/reveal`, { method: "POST" }),
-  open: (path: string) => call<ProjectSummary>("/api/projects", json("POST", { path })),
+  open: (path: string, op?: OpRequestOpts) => call<ProjectSummary>("/api/projects", json("POST", { path }), op),
   project: (pid: string) => call<ProjectSummary>(`/api/projects/${pid}`),
   plan: (pid: string) => call<PlanItem[]>(`/api/projects/${pid}/plan`),
   config: (pid: string) => call<ConfigState>(`/api/projects/${pid}/config`),
@@ -57,13 +77,13 @@ export const api = {
   mergeNext: (pid: string, cid: string) => call<EditResult>(`/api/projects/${pid}/cues/${cid}/merge`, { method: "POST" }),
   insertCue: (pid: string, body: { start: number; end: number; orig?: string }) => call<EditResult>(`/api/projects/${pid}/cues`, json("POST", body)),
   // 被丢弃 / 没用上的画面字恢复成一条字幕（带位置；配了大模型会顺手翻译，note 是没翻成的原因）
-  restoreOcr: (pid: string, oid: string) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/ocr/${oid}/restore`, json("POST", {})),
+  restoreOcr: (pid: string, oid: string, op?: OpRequestOpts) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/ocr/${oid}/restore`, json("POST", {}), op),
   setOcrAvoid: (pid: string, oid: string, avoid: boolean | null) =>
     call<EditResult>(`/api/projects/${pid}/ocr/${oid}/avoid`, json("PATCH", { avoid })),
   // 时间轴右键：以一块来源（字幕 / 画面字 / 语音）新建关联的字幕；并入一条字幕
-  cueFromSource: (pid: string, sid: string) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/sources/${sid}/cue`, json("POST", {})),
-  attachSource: (pid: string, cid: string, sid: string, mode?: "replace") =>
-    call<EditResult & { note?: string | null }>(`/api/projects/${pid}/cues/${cid}/attach`, json("POST", { source: sid, mode })),
+  cueFromSource: (pid: string, sid: string, op?: OpRequestOpts) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/sources/${sid}/cue`, json("POST", {}), op),
+  attachSource: (pid: string, cid: string, sid: string, mode?: "replace", op?: OpRequestOpts) =>
+    call<EditResult & { note?: string | null }>(`/api/projects/${pid}/cues/${cid}/attach`, json("POST", { source: sid, mode }), op),
   clearOrphans: (pid: string) => call<{ ok: boolean }>(`/api/projects/${pid}/edits/orphans`, { method: "DELETE" }),
   // 几条一起改审校状态（播放看过的一批自动标成已审），算一步撤销
   setReview: (pid: string, ids: string[], review: "ok" | "todo" | "flag") => call<EditResult>(`/api/projects/${pid}/review`, json("POST", { ids, review })),
@@ -74,16 +94,17 @@ export const api = {
   shiftCues: (pid: string, body: { delta: number; scope: "subs_unmodified" | "selected"; ids?: string[] }) =>
     call<EditResult & { shifted: number; skipped: number }>(`/api/projects/${pid}/cues/shift`, json("POST", body)),
   // 统一译法：原文相同 / 相近、译法不一样的字幕，大模型逐组判断要不要统一（改动算一步撤销，改过的标待审校）
-  unify: (pid: string) => call<EditResult & { groups: number; same: number; changed: number }>(`/api/projects/${pid}/unify`, { method: "POST" }),
+  unify: (pid: string, op?: OpRequestOpts) => call<EditResult & { groups: number; same: number; changed: number }>(`/api/projects/${pid}/unify`, { method: "POST" }, op),
   undoRedo: (pid: string, action: "undo" | "redo") => call<EditResult>(`/api/projects/${pid}/edits/${action}`, { method: "POST" }),
   addReading: (pid: string, body: { lang: string; src: string; reading: string; scope?: string }) =>
     call<{ saved: string }>(`/api/projects/${pid}/readings`, json("POST", body)),
-  retranslate: (pid: string, cid: string, body: { instruction?: string; lang?: string }) =>
-    call<{ alts: { orig: string; tr: string }[]; lang: string }>(`/api/projects/${pid}/cues/${cid}/retranslate`, json("POST", body)),
-  relisten: (pid: string, cid: string, body: { instruction?: string; lang?: string } = {}) =>
-    call<{ orig: string; tr: string; reason: string; lang: string }>(`/api/projects/${pid}/cues/${cid}/relisten`, json("POST", body)),
-  retranslateBatch: (pid: string, ids: string[], body: { instruction?: string; type?: string; lang?: string } = {}) =>
-    call<EditResult & { updated: number }>(`/api/projects/${pid}/cues/retranslate_batch`, json("POST", { ids, ...body })),
+  retranslate: (pid: string, cid: string, body: { instruction?: string; lang?: string }, op?: OpRequestOpts) =>
+    call<{ alts: { orig: string; tr: string }[]; lang: string }>(`/api/projects/${pid}/cues/${cid}/retranslate`, json("POST", body), op),
+  relisten: (pid: string, cid: string, body: { instruction?: string; lang?: string } = {}, op?: OpRequestOpts) =>
+    call<{ orig: string; tr: string; reason: string; lang: string }>(`/api/projects/${pid}/cues/${cid}/relisten`, json("POST", body), op),
+  retranslateBatch: (pid: string, ids: string[], body: { instruction?: string; type?: string; lang?: string } = {}, op?: OpRequestOpts) =>
+    call<EditResult & { updated: number }>(`/api/projects/${pid}/cues/retranslate_batch`, json("POST", { ids, ...body }), op),
+  cancelOp: (opId: string) => call<{ ok: boolean; cancelled: boolean }>(`/api/ops/${encodeURIComponent(opId)}/cancel`, { method: "POST" }),
   clearUsage: (pid: string) => call<UsageStats>(`/api/projects/${pid}/usage`, { method: "DELETE" }),
   export: (pid: string, profiles?: string[]) => call<{ files: string[]; dir: string }>(`/api/projects/${pid}/export`, json("POST", { profiles })),
   exportBroadcast: (pid: string) =>
@@ -102,12 +123,12 @@ export const api = {
   putSettings: (user_config: Cfg) => call<Settings>("/api/settings", json("PUT", { user_config })),
   putKey: (name: string, key: string) => call<{ ok: boolean }>(`/api/settings/keys/${encodeURIComponent(name)}`, json("PUT", { key })),
   deleteKey: (name: string) => call<{ ok: boolean }>(`/api/settings/keys/${encodeURIComponent(name)}`, { method: "DELETE" }),
-  testProvider: (body: { name?: string; kind?: string; base_url?: string; command?: string; model?: string; key?: string }) =>
-    call<{ ok: boolean; ms?: number; reply?: string; error?: string }>("/api/settings/test", json("POST", body)),
-  providerModels: (body: { name?: string; kind?: string; base_url?: string; command?: string; key?: string; api_key_env?: string }) =>
-    call<ModelListResult>("/api/settings/models", json("POST", body)),
-  cliModels: (body: { kind: "agy" | "codex"; command?: string }) =>
-    call<{ ok: boolean; installed: boolean; path: string; version: string; error: string; models: CliModel[] }>("/api/settings/cli/models", json("POST", body)),
+  testProvider: (body: { name?: string; kind?: string; base_url?: string; command?: string; model?: string; key?: string }, op?: OpRequestOpts) =>
+    call<{ ok: boolean; ms?: number; reply?: string; error?: string }>("/api/settings/test", json("POST", body), op),
+  providerModels: (body: { name?: string; kind?: string; base_url?: string; command?: string; key?: string; api_key_env?: string }, op?: OpRequestOpts) =>
+    call<ModelListResult>("/api/settings/models", json("POST", body), op),
+  cliModels: (body: { kind: "agy" | "codex"; command?: string }, op?: OpRequestOpts) =>
+    call<{ ok: boolean; installed: boolean; path: string; version: string; error: string; models: CliModel[] }>("/api/settings/cli/models", json("POST", body), op),
   presets: () => call<PresetInfo[]>("/api/presets"),
   preset: (id: string) => call<PresetDoc>(`/api/presets/${encodeURIComponent(id)}`),
   putPreset: (id: string, raw: Cfg) => call<PresetDoc>(`/api/presets/${encodeURIComponent(id)}`, json("PUT", { raw })),
@@ -136,8 +157,8 @@ export const api = {
     call<{ pid: string; name: string; running: boolean; values: unknown[] }[]>(`/api/series/${encodeURIComponent(name)}/values`, json("POST", { keys })),
   seriesSync: (name: string, keys: string[][], pids: string[]) =>
     call<{ synced: string[]; skipped: string[] }>(`/api/series/${encodeURIComponent(name)}/sync`, json("POST", { keys, pids })),
-  setup: (pid: string, body: { preset: string; source: string; targets: string[]; series?: string; context?: string; synopsis?: string }) =>
-    call<unknown>(`/api/projects/${pid}/setup`, json("POST", body)),
+  setup: (pid: string, body: { preset: string; source: string; targets: string[]; series?: string; context?: string; synopsis?: string }, op?: OpRequestOpts) =>
+    call<unknown>(`/api/projects/${pid}/setup`, json("POST", body), op),
   adoptSeries: (pid: string, series?: string) =>
     call<{ pid: string; series: string }>(`/api/projects/${pid}/adopt_series`, json("POST", series ? { series } : {})),
   series: () => call<SeriesInfo[]>("/api/series"),
@@ -148,16 +169,16 @@ export const api = {
   seriesSongs: (name: string) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`),
   putSeriesSongs: (name: string, songs: SongItem[]) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`, json("PUT", { songs })),
   upsertSeriesSong: (name: string, song: SongItem) => call<{ series: string; song: SongItem; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs/upsert`, json("POST", { song })),
-  lookupSongs: (body: { title?: string; artist?: string; series?: string; provider?: string; custom_query?: string }) =>
-    call<SongLookupResult>("/api/songs/lookup", json("POST", body)),
-  fallbackSong: (body: { mode: "online" | "structure"; title?: string; artist?: string; series?: string; provider?: string; raw_text?: string; use_llm?: boolean; lang?: string }) =>
-    call<{ song: SongItem }>("/api/songs/fallback", json("POST", body)),
-  identifySong: (pid: string, ids: string[]) =>
-    call<SongIdentifyResult>(`/api/projects/${pid}/cues/identify_song`, json("POST", { ids })),
-  alignSong: (pid: string, body: { ids: string[]; song: SongItem; translate_missing?: boolean; save_to_library?: boolean }) =>
-    call<EditResult & { song: SongItem; matched: number; total: number; locked: number; translated: number; saved_to_library: boolean; saved_translations: number }>(`/api/projects/${pid}/cues/align_song`, json("POST", body)),
-  researchSeries: (name: string, body: { query?: string; content_kind?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/series/${encodeURIComponent(name)}/research`, json("POST", body)),
-  researchProject: (pid: string, body: { query?: string; episode?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/projects/${pid}/research`, json("POST", body)),
+  lookupSongs: (body: { title?: string; artist?: string; series?: string; provider?: string; custom_query?: string }, op?: OpRequestOpts) =>
+    call<SongLookupResult>("/api/songs/lookup", json("POST", body), op),
+  fallbackSong: (body: { mode: "online" | "structure"; title?: string; artist?: string; series?: string; provider?: string; raw_text?: string; use_llm?: boolean; lang?: string }, op?: OpRequestOpts) =>
+    call<{ song: SongItem }>("/api/songs/fallback", json("POST", body), op),
+  identifySong: (pid: string, ids: string[], op?: OpRequestOpts) =>
+    call<SongIdentifyResult>(`/api/projects/${pid}/cues/identify_song`, json("POST", { ids }), op),
+  alignSong: (pid: string, body: { ids: string[]; song: SongItem; translate_missing?: boolean; save_to_library?: boolean }, op?: OpRequestOpts) =>
+    call<EditResult & { song: SongItem; matched: number; total: number; locked: number; translated: number; saved_to_library: boolean; saved_translations: number }>(`/api/projects/${pid}/cues/align_song`, json("POST", body), op),
+  researchSeries: (name: string, body: { query?: string; content_kind?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}, op?: OpRequestOpts) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/series/${encodeURIComponent(name)}/research`, json("POST", body), op),
+  researchProject: (pid: string, body: { query?: string; episode?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}, op?: OpRequestOpts) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/projects/${pid}/research`, json("POST", body), op),
   components: () => call<ComponentStatus>("/api/components"),
   installComponent: (name: string, remove = false) => call<unknown>(`/api/components/${name}`, json("POST", { remove })),
   peaks: (pid: string) => call<{ per_second: number; peaks: number[] }>(`/api/projects/${pid}/media/peaks`),

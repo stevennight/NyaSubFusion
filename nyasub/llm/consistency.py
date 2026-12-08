@@ -5,7 +5,7 @@
 """
 from collections import defaultdict
 
-from ..env import Cancelled, log
+from ..env import Cancelled, log, op_stage
 from ..textutil import fmt_time, full_sim, norm
 
 MIN_LEN = 3      # 太短的（“うん”这类两三个字的应答）不找
@@ -114,8 +114,10 @@ def unify(llm, cues, src, tgt, tgt_code, batch=8):
     log(f"统一译法：{len(groups)} 组原文相同 / 相近、译法不一样，请大模型逐组判断")
     by_id = {c["id"]: c for c in cues}
     report = []
-    for k in range(0, len(groups), batch):
+    total_batches = (len(groups) + batch - 1) // batch
+    for bi, k in enumerate(range(0, len(groups), batch)):
         part = groups[k:k + batch]
+        op_stage(f"逐组判断译法一致性（第 {bi + 1}/{total_batches} 批，共 {len(groups)} 组）…", done=bi, total=total_batches)
         prompt = "\n\n".join(_group_text(n, g, cues, tgt_code) for n, g in enumerate(part, 1))
         try:
             res = llm.chat_json(_system(src, tgt), prompt)

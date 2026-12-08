@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api } from "../api";
+import { api, isCancelledError } from "../api";
 import { Modal } from "../components/Modal";
 import { SongLookupPanel } from "../components/SongLookupModal";
 import { TimeJump } from "../components/TimeJump";
@@ -205,8 +205,45 @@ export function EditorPage() {
       await s.applyEdit(r);
       if (r.cue) setSel(r.cue.id);
       if (msg) s.toast(msg);
-    } catch (e) { s.setError((e as Error).message); }
+    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); }
   }, [s]);
+  // 按 cue.id 缓存单条重译 / 重听的进行中状态与结果，避免切换字幕或开启「选中跟随播放」时状态丢失
+  const [altsMap, setAltsMap] = useState<Record<string, { orig: string; tr: string }[] | "loading">>({});
+  const [heardMap, setHeardMap] = useState<Record<string, { orig: string; tr: string; reason: string; lang: string } | "loading">>({});
+  const selRef = useRef(sel);
+  selRef.current = sel;
+  const runRetranslate = useCallback(async (cue: Cue, idx: number, instruction: string) => {
+    if (!s.pid) return;
+    const cid = cue.id;
+    setAltsMap((m) => ({ ...m, [cid]: "loading" }));
+    setHeardMap((m) => { const n = { ...m }; delete n[cid]; return n; });
+    try {
+      const r = await s.runOp(`重译 #${idx + 1}`, (op) => api.retranslate(s.pid!, cid, { instruction }, op), { detail: "请求大模型生成译文候选…" });
+      setAltsMap((m) => ({ ...m, [cid]: r.alts }));
+      if (selRef.current !== cid) {
+        s.toast(`#${idx + 1} 重译完成（${r.alts.length} 个候选）`, { label: `查看 #${idx + 1}`, run: () => select(cid) });
+      }
+    } catch (e) {
+      setAltsMap((m) => { const n = { ...m }; delete n[cid]; return n; });
+      if (!isCancelledError(e)) s.setError((e as Error).message);
+    }
+  }, [s, select]);
+  const runRelisten = useCallback(async (cue: Cue, idx: number, instruction: string) => {
+    if (!s.pid) return;
+    const cid = cue.id;
+    setAltsMap((m) => { const n = { ...m }; delete n[cid]; return n; });
+    setHeardMap((m) => ({ ...m, [cid]: "loading" }));
+    try {
+      const r = await s.runOp(`重听 #${idx + 1}`, (op) => api.relisten(s.pid!, cid, { instruction }, op), { detail: "截取原声与画面…" });
+      setHeardMap((m) => ({ ...m, [cid]: r }));
+      if (selRef.current !== cid) {
+        s.toast(`#${idx + 1} 精听完成`, { label: `查看 #${idx + 1}`, run: () => select(cid) });
+      }
+    } catch (e) {
+      setHeardMap((m) => { const n = { ...m }; delete n[cid]; return n; });
+      if (!isCancelledError(e)) s.setError((e as Error).message);
+    }
+  }, [s, select]);
   // 撤销 / 重做：跳到改动的那一条（闪一下），提示改了什么，提示里可以直接反悔
   const [flash, setFlash] = useState<string | null>(null);
   const undoRedo = useCallback(async (action: "undo" | "redo") => {
@@ -244,15 +281,14 @@ export function EditorPage() {
   const runUnify = useCallback(async () => {
     if (!s.pid || unifying) return;
     setUnifying(true);
-    s.toast("正在统一译法：找出原文相同 / 相近的字幕，请大模型逐组判断（要一两分钟）…");
     try {
-      const r = await api.unify(s.pid);
+      const r = await s.runOp("统一全集译法", (op) => api.unify(s.pid!, op), { detail: "扫描原文相同或相近的字幕分组…" });
       await s.reload();
       s.toast(!r.groups ? "没有找到译法不一致的字幕"
         : r.changed ? `统一译法：${r.groups} 组里 ${r.same} 组是同一回事，改了 ${r.changed} 条（已标待审校）`
           : `统一译法：${r.groups} 组都看过了，不用改`,
               r.changed ? { label: "撤销 (Ctrl+Z)", run: () => undoRedoRef.current("undo") } : undefined);
-    } catch (e) { s.setError((e as Error).message); } finally { setUnifying(false); }
+    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); } finally { setUnifying(false); }
   }, [s, unifying]);
   const insertAt = useCallback(() => s.pid && edit(() => api.insertCue(s.pid!, { start: Math.round(time * 100) / 100, end: Math.round((time + 2) * 100) / 100 }), "已插入一条空字幕"), [s.pid, edit, time]);
 
@@ -495,18 +531,37 @@ export function EditorPage() {
                 onSourceCue={(c: Candidate) => {
                   const got: { note?: string | null }[] = [];
                   setAddingCount((n) => n + 1);
-                  s.toast(`正在以 ${c.id} 新建字幕（携带全集术语与前后文翻译中）…`);
-                  edit(async () => { const r = await api.cueFromSource(s.pid!, c.id); got.push(r); return r; })
-                    .then(() => got[0] && s.toast(got[0].note ? `已新建字幕；${got[0].note}` : `已新建字幕并翻译：${c.text.replace(/\n/g, " ")}`))
-                    .finally(() => setAddingCount((n) => Math.max(0, n - 1)));
+                  edit(async () => {
+                    const r = await s.runOp(`新建字幕 (${c.id})`, (op) => api.cueFromSource(s.pid!, c.id, op), { detail: "携带术语与前后文翻译中…" });
+                    got.push(r);
+                    return r;
+                  }).then(() => {
+                    if (!got[0]) return;
+                    const note = got[0].note;
+                    if (note && /失败|没有配置|没给出/.test(note)) {
+                      s.setError(`已新建字幕（${c.id}），但${note}`);
+                    } else {
+                      s.toast(note ? `已新建字幕；${note}` : `已新建字幕并翻译：${c.text.replace(/\n/g, " ")}`);
+                    }
+                  }).finally(() => setAddingCount((n) => Math.max(0, n - 1)));
                 }}
                 onSourceAttach={(c: Candidate, id: string, replace?: boolean) => {
                   const got: { note?: string | null }[] = [];
-                  const verb = replace ? `用 ${c.id} 替换 #${id} 的原文` : `把 ${c.id} 并入 #${id}`;
-                  s.toast(`正在${verb}（重新翻译要几秒）…`);
-                  edit(async () => { const r = await api.attachSource(s.pid!, id, c.id, replace ? "replace" : undefined); got.push(r); return r; })
-                    .then(() => got[0] && s.toast(got[0].note ? `已${replace ? "替换" : "并入"} #${id}；${got[0].note}`
-                      : replace ? `已替换 #${id} 的原文并重新翻译（Ctrl+Z 撤销）` : `已并入 #${id} 并重新翻译，记得看一下分段`));
+                  const label = replace ? `替换 #${id} 原文 (${c.id})` : `并入 #${id} (${c.id})`;
+                  edit(async () => {
+                    const r = await s.runOp(label, (op) => api.attachSource(s.pid!, id, c.id, replace ? "replace" : undefined, op), { detail: "重新翻译并分段中…" });
+                    got.push(r);
+                    return r;
+                  }).then(() => {
+                    if (!got[0]) return;
+                    const note = got[0].note;
+                    if (note && /失败|没有配置|没给出/.test(note)) {
+                      s.setError(`已${replace ? "替换" : "并入"} #${id}，但${note}`);
+                    } else {
+                      s.toast(note ? `已${replace ? "替换" : "并入"} #${id}；${note}`
+                        : replace ? `已替换 #${id} 的原文并重新翻译（Ctrl+Z 撤销）` : `已并入 #${id} 并重新翻译，记得看一下分段`);
+                    }
+                  });
                 }}
                 onOcrAvoid={setOcrAvoid}
                 onDropped={(c: Candidate) => {
@@ -516,10 +571,19 @@ export function EditorPage() {
                     label: "恢复成字幕",
                     run: () => {
                       const got: { note?: string | null }[] = [];  // 成功了才有（失败时 edit 自己报错）
-                      s.toast(`正在恢复 ${c.id}（翻译要几秒）…`);
-                      edit(async () => { const r = await api.restoreOcr(s.pid!, c.id); got.push(r); return r; })
-                        .then(() => got[0] && s.toast(got[0].note ? `已恢复成字幕；${got[0].note}`
-                          : `已恢复成字幕并翻译：${c.text.replace(/\n/g, " ")}`));
+                      edit(async () => {
+                        const r = await s.runOp(`恢复画面字 (${c.id})`, (op) => api.restoreOcr(s.pid!, c.id, op), { detail: "翻译并写入字幕…" });
+                        got.push(r);
+                        return r;
+                      }).then(() => {
+                        if (!got[0]) return;
+                        const note = got[0].note;
+                        if (note && /失败|没有配置|没给出/.test(note)) {
+                          s.setError(`已恢复画面字（${c.id}），但${note}`);
+                        } else {
+                          s.toast(note ? `已恢复成字幕；${note}` : `已恢复成字幕并翻译：${c.text.replace(/\n/g, " ")}`);
+                        }
+                      });
                     },
                   } : undefined;
                   s.toast(`${c.id}「${c.text}」${c.dropped ? `已丢弃（${DROP[c.dropped] ?? c.dropped}${c.ruby_of ? `，是 ${c.ruby_of} 上的注音` : ""}）` : c.dup_of ? "与字幕重复，已去掉" : "没有用到"}`, restore);
@@ -637,14 +701,13 @@ export function EditorPage() {
                   <button className="btn sm pri" disabled={batchBusy} onClick={async () => {
                     if (!s.pid) return;
                     setBatchBusy(true);
-                    s.toast(`正在整批重译 ${multiSel.length} 条（携带全集术语与前后文，请稍候）…`);
                     try {
-                      const r = await api.retranslateBatch(s.pid, multiSel, { instruction: batchNote.trim() || undefined });
+                      const r = await s.runOp(`整批重译（${multiSel.length} 条）`, (op) => api.retranslateBatch(s.pid!, multiSel, { instruction: batchNote.trim() || undefined }, op), { detail: "携带术语与前后文请求大模型…" });
                       await s.applyEdit(r);
                       setBatchNoteOpen(false);
                       setBatchNote("");
                       s.toast(`已完成 ${r.updated} 条整批重译（Ctrl+Z 可整批撤销）`);
-                    } catch (e) { s.setError((e as Error).message); }
+                    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); }
                     finally { setBatchBusy(false); }
                   }}>{batchBusy ? `⏳ 正在重译 ${multiSel.length} 条…` : `开始整批重译 (${multiSel.length} 条)`}</button>
                   <button className="btn sm ghost" disabled={batchBusy} onClick={() => setBatchNoteOpen(false)}>收起</button>
@@ -769,6 +832,12 @@ export function EditorPage() {
       })()}
       {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout])} cue={selected} index={cues.indexOf(selected)} onStep={step}
                                time={time} prev={cues[cues.indexOf(selected) - 1]} next={cues[cues.indexOf(selected) + 1]} target={target} onHint={setHint}
+                               alts={altsMap[selected.id] ?? null}
+                               heard={heardMap[selected.id] ?? null}
+                               onClearAlts={() => setAltsMap((m) => { const n = { ...m }; delete n[selected.id]; return n; })}
+                               onClearHeard={() => setHeardMap((m) => { const n = { ...m }; delete n[selected.id]; return n; })}
+                               onRetranslate={(instr) => runRetranslate(selected, cues.indexOf(selected), instr)}
+                               onRelisten={(instr) => runRelisten(selected, cues.indexOf(selected), instr)}
                                onSplit={() => edit(() => api.splitCue(s.pid!, selected.id, time), "已拆成两条")}
                                onPieces={(body) => edit(() => api.cuePieces(s.pid!, selected.id, body),
                                  body.action === "join" ? "已合成一段" : body.action === "cut" ? "已分成两段"
@@ -799,9 +868,14 @@ type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: 
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
-function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSplit, onPieces, onMergeUp, onMergeDown }: {
+function Inspector({ cue, index, onStep, time, prev, next, target, onHint, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown }: {
   cue: Cue; index: number; onStep: (d: number) => void; time: number; prev?: Cue; next?: Cue; target: string;
-  onHint: (id: string | null) => void; onSplit: () => void; onPieces: (body: PieceAction) => void;
+  onHint: (id: string | null) => void;
+  alts: { orig: string; tr: string }[] | "loading" | null;
+  heard: { orig: string; tr: string; reason: string; lang: string } | "loading" | null;
+  onClearAlts: () => void; onClearHeard: () => void;
+  onRetranslate: (instruction: string) => void; onRelisten: (instruction: string) => void;
+  onSplit: () => void; onPieces: (body: PieceAction) => void;
   onMergeUp: () => void; onMergeDown: () => void;
 }) {
   // 合并按钮的提示：和哪一条合并、合并后的时间和文字
@@ -838,10 +912,9 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
     return segs.map((_, i) => ps[i] ?? "");
   };
   const [texts, setTexts] = useState<Record<string, string[]>>(() => Object.fromEntries(fields.map((f) => [f, piecesOf(f)])));
-  const [alts, setAlts] = useState<{ orig: string; tr: string }[] | null>(null);
-  const [heard, setHeard] = useState<{ orig: string; tr: string; reason: string; lang: string } | "loading" | null>(null);
   const [instr, setInstr] = useState("");
   const [busy, setBusy] = useState(false);
+  const aiBusy = alts === "loading" || heard === "loading";
   const [scaleDraft, setScaleDraft] = useState<number | null>(null);
   useEffect(() => { setScaleDraft(null); }, [cue.id, cue.style_override?.size_scale]);
   const [pop, setPop] = useState<{ wi: number; si: number; x: number; y: number; value: string } | null>(null);
@@ -879,24 +952,8 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
     if (ps.some(([a, b]) => b - a < 0.2)) { s.setError("每段至少要 0.2 秒，而且不能和相邻的段颠倒"); return; }
     patch({ start: ps[0][0], end: ps[ps.length - 1][1], ...(multi ? { parts: ps } : {}) }, "时间已保存");
   };
-  const retranslate = async () => {
-    if (!s.pid) return;
-    setBusy(true);
-    setAlts([]);
-    setHeard(null);
-    try { setAlts((await api.retranslate(s.pid, cue.id, { instruction: instr })).alts); }
-    catch (e) { setAlts(null); s.setError((e as Error).message); }
-    finally { setBusy(false); }
-  };
-  const relisten = async () => {
-    if (!s.pid) return;
-    setBusy(true);
-    setAlts(null);
-    setHeard("loading");
-    try { setHeard(await api.relisten(s.pid, cue.id, { instruction: instr })); }
-    catch (e) { setHeard(null); s.setError((e as Error).message); }
-    finally { setBusy(false); }
-  };
+  const retranslate = () => onRetranslate(instr);
+  const relisten = () => onRelisten(instr);
   const saveReading = async () => {
     if (!pop || !s.pid) return;
     const w = words[pop.wi];
@@ -1228,18 +1285,22 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
           </div>
         ))}
         <div className="row" style={{ marginTop: 8 }}>
-          <button className="btn sm" disabled={busy} onClick={retranslate} title={multi ? "整句一起重译，候选会按同样的段数分好" : "重新翻译这一句"}>↻ 整句重新翻译</button>
-          <button className="btn sm" disabled={busy} onClick={relisten} title="截取这句前后 3 秒原声 + 画面帧 + 本集术语表，请大模型重新精听并给出原文和译文建议">🎧 重听这一句</button>
+          <button className="btn sm" disabled={busy || aiBusy} onClick={retranslate} title={multi ? "整句一起重译，候选会按同样的段数分好" : "重新翻译这一句"}>
+            {alts === "loading" ? "⏳ 重译中…" : "↻ 整句重新翻译"}
+          </button>
+          <button className="btn sm" disabled={busy || aiBusy} onClick={relisten} title="截取这句前后 3 秒原声 + 画面帧 + 本集术语表，请大模型重新精听并给出原文和译文建议">
+            {heard === "loading" ? "⏳ 精听中…" : "🎧 重听这一句"}
+          </button>
           <input className="inp" style={{ flex: 1 }} placeholder="附加要求，例如：更口语一点 / 注意当地地名" value={instr} onChange={(e) => setInstr(e.target.value)} />
         </div>
         {heard && (
           <div className="alts">
-            {heard === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在截取原声和画面精听…</div> : (
+            {heard === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在截取原声和画面精听（可在右下角查看实时阶段或取消）…</div> : (
               <button onClick={() => {
                 const body: Record<string, unknown> = { orig: heard.orig, parts: null };
                 if (heard.tr) body.tr = { [heard.lang || d.targets[0]]: heard.tr };
                 patch(body, "已按精听结果更新原文与译文（Ctrl+Z 可撤销）");
-                setHeard(null);
+                onClearHeard();
               }}>
                 <div className="dim" style={{ fontSize: 11 }}>精听建议{heard.reason ? ` · ${heard.reason}` : ""}（点此采纳）</div>
                 <div className="piece ja">{heard.orig}</div>
@@ -1250,14 +1311,14 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onSpl
         )}
         {alts && (
           <div className="alts">
-            {alts.length === 0 ? <div className="dim" style={{ marginTop: 8 }}>请求中…</div> : alts.map((alt) => {
+            {alts === "loading" ? <div className="dim" style={{ marginTop: 8 }}>正在请求大模型生成译文候选（可在右下角查看实时阶段或取消）…</div> : alts.map((alt) => {
               // 分段变了（原文的“｜”位置不同）：原文一起换，每段时间按来源重新算
               const resplit = alt.orig !== cue.orig.text;
               const op = splitBars(alt.orig), tp = splitBars(alt.tr);
               return (
                 <button key={alt.orig + alt.tr} onClick={() => {
                   patch({ tr: { [d.targets[0]]: alt.tr }, ...(resplit ? { orig: alt.orig, parts: null } : {}) }, resplit ? "已替换译文并重新分段" : "已替换译文");
-                  setAlts(null);
+                  onClearAlts();
                 }}>
                   <div className="dim" style={{ fontSize: 11 }}>{tp.length > 1 ? `分 ${tp.length} 段` : "不分段"}{resplit ? " · 分段有调整" : ""}</div>
                   {tp.map((p, i) => <div key={i} className="piece">{p}{resplit && op[i] && <div className="dim ja" style={{ fontSize: 11 }}>{op[i]}</div>}</div>)}
@@ -1349,7 +1410,7 @@ function AlignSongModal({ pid, ids, seriesName, onClose, onAligned }: {
   const runIdentify = async () => {
     setIdentifying(true);
     try {
-      const r = await api.identifySong(pid, ids);
+      const r = await s.runOp(`辨曲查找（${ids.length} 条）`, (op) => api.identifySong(pid, ids, op), { detail: "匹配作品库 / 听音辨曲…" });
       setIdentRes(r);
       setPanelKey((k) => k + 1);
       if (r.matched_library_song) {
@@ -1360,7 +1421,7 @@ function AlignSongModal({ pid, ids, seriesName, onClose, onAligned }: {
         s.toast("未能从音频自动辨认出歌名，请在下方直接输入歌名查找或粘贴歌词");
       }
     } catch (e) {
-      s.setError((e as Error).message);
+      if (!isCancelledError(e)) s.setError((e as Error).message);
     } finally {
       setIdentifying(false);
     }
@@ -1369,15 +1430,15 @@ function AlignSongModal({ pid, ids, seriesName, onClose, onAligned }: {
   const applySong = async (song: SongItem) => {
     setAligning(true);
     try {
-      const r = await api.alignSong(pid, {
+      const r = await s.runOp(`对齐歌曲《${song.title}》`, (op) => api.alignSong(pid, {
         ids,
         song,
         translate_missing: translateMissing,
         save_to_library: saveToLibrary,
-      });
+      }, op), { detail: "校准歌词时间与卡拍…" });
       await onAligned(r);
     } catch (e) {
-      s.setError((e as Error).message);
+      if (!isCancelledError(e)) s.setError((e as Error).message);
     } finally {
       setAligning(false);
     }

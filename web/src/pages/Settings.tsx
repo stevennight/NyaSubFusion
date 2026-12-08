@@ -1,6 +1,6 @@
 // 全局设置：大模型接口（Key 存系统凭据库）、用途分配、预设、下载镜像。只放跟这台电脑有关的，所有项目共用。
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isCancelledError } from "../api";
 import { GpuComponents } from "../components/GpuComponents";
 import { ModelPicker } from "../components/ModelPicker";
 import { useStore } from "../store";
@@ -72,8 +72,12 @@ export function SettingsPage({ onEditPreset }: { onEditPreset: (id: string) => v
     const body = isCliKind(k)
       ? { name: p.name, kind: k, command: p.command ?? "", model: p.model }
       : (keys[p.name] ? { ...p, kind: k, key: keys[p.name] } : { name: p.name, kind: k, base_url: p.base_url, model: p.model });
-    const r = await api.testProvider(body);
-    setTests({ ...tests, [p.name]: r.ok ? `✓ 连接成功，${r.ms} ms（回复：${r.reply}）` : `✗ ${r.error}` });
+    try {
+      const r = await s.runOp(`测试接口：${p.name}`, (op) => api.testProvider(body, op), { detail: `正在向 ${p.model || p.name} 发送连通性测试…` });
+      setTests((t) => ({ ...t, [p.name]: r.ok ? `✓ 连接成功，${r.ms} ms（回复：${r.reply}）` : `✗ ${r.error}` }));
+    } catch (e) {
+      setTests((t) => ({ ...t, [p.name]: isCancelledError(e) ? "已取消" : `✗ ${(e as Error).message}` }));
+    }
   };
   const modelSig = (p: Provider) => {
     const k = kindOf(p);
@@ -86,15 +90,19 @@ export function SettingsPage({ onEditPreset }: { onEditPreset: (id: string) => v
     const sig = modelSig(p);
     setModelLists((m) => ({ ...m, [p.name]: { ...(m[p.name] ?? { models: [] }), loading: true, error: "" } }));
     try {
-      const r = isCliKind(k)
-        ? await api.providerModels({ name: p.name, kind: k, command: p.command ?? "" })
-        : await api.providerModels({
-            name: p.name,
-            kind: k,
-            base_url: p.base_url,
-            api_key_env: p.api_key_env ?? "",
-            ...(keys[p.name] ? { key: keys[p.name] } : {}),
-          });
+      const r = await s.runOp(
+        `读取模型列表：${p.name}`,
+        (op) => (isCliKind(k)
+          ? api.providerModels({ name: p.name, kind: k, command: p.command ?? "" }, op)
+          : api.providerModels({
+              name: p.name,
+              kind: k,
+              base_url: p.base_url,
+              api_key_env: p.api_key_env ?? "",
+              ...(keys[p.name] ? { key: keys[p.name] } : {}),
+            }, op)),
+        { detail: isCliKind(k) ? `探测本机 ${k} 可用模型…` : "请求 /models 接口…" },
+      );
       setModelLists((m) => ({
         ...m,
         [p.name]: {
@@ -111,7 +119,7 @@ export function SettingsPage({ onEditPreset }: { onEditPreset: (id: string) => v
     } catch (e) {
       setModelLists((m) => ({
         ...m,
-        [p.name]: { ...(m[p.name] ?? { models: [] }), loading: false, loaded: true, sig, error: (e as Error).message },
+        [p.name]: { ...(m[p.name] ?? { models: [] }), loading: false, loaded: true, sig, error: isCancelledError(e) ? "" : (e as Error).message },
       }));
     }
   };

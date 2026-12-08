@@ -1018,9 +1018,11 @@ def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruc
     context 是前后几条字幕（含当前条）；sources 是这条字幕的来源条目（带时间）。
     orig_edited：用户手动改过原文——按改后的原文翻译，来源只用来看时间和语境，原文里删掉的不能从来源里加回来。"""
     from ..core import segments
+    from ..env import op_stage
     from .client import LLM
 
     llm = LLM(cfg, cache_dir=cache_dir)
+    op_stage(f"请 {getattr(llm, 'model', '大模型')} 翻译候选…")
     src, tgt = lang.get(src_code), lang.get(tgt_code)
     cur_orig = cue["orig"]["text"]
     cur_tr = cue.get("tr", {}).get(tgt_code, {}).get("text", "")
@@ -1080,6 +1082,7 @@ def retranslate_batch(cfg, cache_dir, all_cues, target_ids, src_code, tgt_code, 
     复用整部翻译的完整上下文（节目信息、剧情概要、术语表、目标语言排版规范、前后文已翻字幕），
     把选中的所有条目作为一个连贯整体发给大模型统一翻译，按原 id 逐条返回 {cid: tr}。"""
     from ..core import segments
+    from ..env import op_stage
     from .client import LLM
 
     want = set(target_ids)
@@ -1114,8 +1117,10 @@ def retranslate_batch(cfg, cache_dir, all_cues, target_ids, src_code, tgt_code, 
     gl_text = prompts.glossary_text(terms)
     flat = lambda t: (t or "").replace("\n", " / ")
     out = {}
-    for k in range(0, len(idxs), batch_size):
+    total_batches = (len(idxs) + batch_size - 1) // batch_size
+    for bi, k in enumerate(range(0, len(idxs), batch_size)):
         group_idx = idxs[k:k + batch_size]
+        op_stage(f"正在整批重译（第 {bi + 1}/{total_batches} 批，共 {len(idxs)} 条）…", done=bi, total=total_batches)
         lo, hi = group_idx[0], group_idx[-1]
         before = [ordered[j] for j in range(max(0, lo - 6), lo)]
         after = [ordered[j] for j in range(hi + 1, min(len(ordered), hi + 5))]

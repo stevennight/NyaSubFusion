@@ -9,7 +9,7 @@
 """
 from pathlib import Path
 
-from ..env import Cancelled, log, progress
+from ..env import Cancelled, log, op_stage, progress
 from ..textutil import fmt_time
 
 SPEECH = ("dialogue", "monologue", "song")  # 听对话、独白与歌曲（可辨语调与多音字读音）；客观旁白一般无歧义
@@ -197,7 +197,7 @@ def _extract_frame(video, t, out_path):
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, float(t)):.3f}", "-i", str(video),
              "-frames:v", "1", "-vf", "scale=960:-1", str(out_path)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
         )
         return out_path if Path(out_path).exists() and Path(out_path).stat().st_size > 0 else None
     except Exception:
@@ -216,6 +216,7 @@ def relisten_one(cue, context_cues, cfg, cache_dir, wav, video, clip_dir, src_pa
     if not wav or not Path(wav).exists():
         raise RuntimeError("找不到项目音频文件（audio.wav），无法重听")
 
+    op_stage("截取原声与画面…")
     a = max(0.0, float(cue["start"]) - float(audio_offset) - 3.0)
     b = max(a + 0.5, float(cue["end"]) - float(audio_offset) + 3.0)
     clip_dir = Path(clip_dir)
@@ -261,6 +262,7 @@ def relisten_one(cue, context_cues, cfg, cache_dir, wav, video, clip_dir, src_pa
         lines.append(f"\n用户补充提示：{instruction.strip()}")
     lines.append("\n请仔细听音频并输出 JSON。")
 
+    op_stage(f"请 {ep['model']} 精听原声…")
     llm = LLM(cfg, cache_dir=cache_dir, no_cache=True, effort=cfg.effort(purpose), purpose=purpose)
     images = [{"path": str(frame_path), "label": "当前画面"}] if frame_path else None
     res = llm.chat_json(RELISTEN_SYSTEM, "\n".join(lines), images=images, audio=(audio_path, fmt))

@@ -1,6 +1,6 @@
 // 新建项目向导：第一次打开一个视频（还没有 project.toml）时显示。「任务」里批量加入用同一套选项（useSetup）。
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isCancelledError } from "../api";
 import { useStore } from "../store";
 import type { PresetInfo, ProjectSummary, SeriesInfo } from "../types";
 import { SeriesPicker } from "./SeriesPicker";
@@ -82,9 +82,9 @@ export function SetupWizard({ summary, onDone, onCancel, series = "" }: { summar
   const create = async () => {
     setBusy(true);
     try {
-      await api.setup(summary.id, st.opts);
+      await s.runOp(`创建项目：${summary.name}`, (op) => api.setup(summary.id, st.opts, op), { detail: "写入项目配置…", cancelable: false });
       onDone();
-    } catch (e) { s.setError((e as Error).message); } finally { setBusy(false); }
+    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); } finally { setBusy(false); }
   };
 
   return (

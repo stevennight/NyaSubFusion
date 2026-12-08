@@ -221,9 +221,32 @@ class Hub:
         self.backlog: dict[str, list] = {}
         self.rounds: dict[str, dict] = {}  # 每个项目这一轮的步骤（日志多了 backlog 会截掉开头，单独留一份）
         self.threads: dict[int, str] = {}  # 线程 → 项目
+        self.ops: dict[str, threading.Event] = {}  # 交互式耗时请求 op_id → 取消标志
+        self._ops_lock = threading.Lock()
         env.on_event(self._on_event)
 
+    def register_op(self, op_id: str) -> threading.Event:
+        ev = threading.Event()
+        with self._ops_lock:
+            self.ops[op_id] = ev
+        return ev
+
+    def unregister_op(self, op_id: str):
+        with self._ops_lock:
+            self.ops.pop(op_id, None)
+
+    def cancel_op(self, op_id: str) -> bool:
+        with self._ops_lock:
+            ev = self.ops.get(op_id)
+        if ev is not None:
+            ev.set()
+            return True
+        return False
+
     def _on_event(self, ev):
+        if ev.get("type") == "op":
+            self.publish("_ops", ev)
+            return
         pid = self.threads.get(threading.get_ident())
         if pid:
             self.publish(pid, ev)
@@ -311,12 +334,43 @@ def create_app(token: str | None = None) -> FastAPI:
 
     app = FastAPI(title="NyaSubFusion", version=__version__, lifespan=lifespan)
 
+    @app.exception_handler(env.Cancelled)
+    async def _on_cancelled(_request: Request, _exc: env.Cancelled):
+        return JSONResponse({"detail": "已取消"}, status_code=499)
+
+    @app.exception_handler(TimeoutError)
+    async def _on_timeout(_request: Request, exc: TimeoutError):
+        return JSONResponse({"detail": f"请求超时：{exc}"}, status_code=504)
+
+    @app.exception_handler(RuntimeError)
+    async def _on_runtime_error(_request: Request, exc: RuntimeError):
+        return JSONResponse({"detail": str(exc) or "操作失败"}, status_code=400)
+
     @app.middleware("http")
     async def _auth(request: Request, call_next):
         if token and request.url.path.startswith("/api") and \
                 request.headers.get("x-nyasub-token") != token and request.query_params.get("token") != token:
             return JSONResponse({"detail": "token 不对"}, status_code=401)
-        return await call_next(request)
+        op_id = (request.headers.get("x-nyasub-op") or "").strip()
+        if not op_id:
+            return await call_next(request)
+        m = re.match(r"^/api/projects/([^/]+)/", request.url.path)
+        pid = m.group(1) if m else None
+        cancel_ev = hub.register_op(op_id)
+        tok = env.push_op(op_id, cancel=cancel_ev, pid=pid)
+        try:
+            return await call_next(request)
+        finally:
+            env.pop_op(tok)
+            hub.unregister_op(op_id)
+
+    @app.post("/api/ops/{op_id}/cancel")
+    def cancel_op(op_id: str):
+        """取消正在进行的交互式耗时请求（新建翻译、重译、重听、统一译法等）。"""
+        hit = hub.cancel_op(op_id)
+        if hit:
+            hub.publish("_ops", {"type": "op", "id": op_id, "detail": "正在取消…"})
+        return {"ok": True, "cancelled": hit}
 
     # ---------- 工具 ----------
     def project_paths(pid):
@@ -683,6 +737,7 @@ def create_app(token: str | None = None) -> FastAPI:
         from ..sources import media
 
         entry = projects.add(body["path"], body.get("workdir"))
+        env.op_stage("探测视频轨、音轨与字幕…")
         out = summary(entry["id"])
         _, proj = project_paths(entry["id"])
         out["configured"] = (proj / "project.toml").exists()
@@ -1897,6 +1952,8 @@ def create_app(token: str | None = None) -> FastAPI:
                           sources, orig_edited=edited)
                 if alts and alts[0].get("tr"):
                     out[tgt] = alts[0]
+            except env.Cancelled:
+                raise
             except Exception as e:  # 翻译失败也照样保存，译文自己填
                 note = f"翻译失败（{e}），译文要自己填"
         if not out and note is None:
@@ -1932,6 +1989,7 @@ def create_app(token: str | None = None) -> FastAPI:
         if users:
             dup = "这一块已经用在 " + "、".join(f"#{u}" for u in users) + " 里了，两条会同时显示，记得删掉重复的部分"
             note = f"{dup}；{note}" if note else dup
+        env.op_stage("写入字幕并重新注音…")
         return {**_edit_result(pid, nid), "note": note}
 
     @app.post("/api/projects/{pid}/sources/{sid}/cue")
@@ -2021,6 +2079,7 @@ def create_app(token: str | None = None) -> FastAPI:
             elif note:
                 note = note.replace("译文要自己填", "新加的部分要自己补进译文")
         EditStore(run.proj).set_fields(cid, body)
+        env.op_stage("写入字幕并重新注音…")
         return {**_edit_result(pid, cid), "note": note}
 
     @app.delete("/api/projects/{pid}/edits/orphans")
@@ -2255,6 +2314,7 @@ def create_app(token: str | None = None) -> FastAPI:
         if not updates:
             raise HTTPException(500, "大模型没有返回有效译文，请重试")
         EditStore(run.proj).set_each(updates)
+        env.op_stage("写入译文并重新注音…")
         return {**_edit_result(pid), "updated": len(updates)}
 
     @app.post("/api/projects/{pid}/cues/identify_song")
@@ -2277,6 +2337,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
         series_name = run.cfg.project.series or ""
         sdir = config_mod.series_dir(series_name) if series_name else None
+        env.op_stage("匹配作品歌曲库…")
         lib_songs = songs_mod.load_songs(sdir)
         matched_song, mapping, score = songs_mod.match_song_library(block, lib_songs)
         if matched_song and mapping:
@@ -2291,11 +2352,13 @@ def create_app(token: str | None = None) -> FastAPI:
 
         orig_wav_rel = (run.results.get("audio") or {}).get("wav")
         orig_wav = (run.proj / orig_wav_rel) if orig_wav_rel else None
+        env.op_stage("切取选中区间原声辨认歌曲…")
         ident = songs_mod.identify_song_from_audio(
             orig_wav, block[0]["start"], block[-1]["end"], block, run.cfg, cache_dir=run.proj / "llm_cache",
         )
         lookup = None
         if ident and ident.get("title"):
+            env.op_stage(f"检索《{ident['title']}》官方歌词候选…")
             lookup = research.lookup_song_candidates(
                 title=ident["title"], artist=ident.get("artist", ""), series=series_name,
                 cfg=run.cfg, cache_dir=run.proj / "llm_cache",
@@ -2345,6 +2408,7 @@ def create_app(token: str | None = None) -> FastAPI:
         orig_wav = (run.proj / orig_wav_rel) if orig_wav_rel else None
         vocals_wav = run.proj.media("vocals.wav") if run.proj.media("vocals.wav").exists() else None
 
+        env.op_stage(f"对齐《{song['title']}》原文并校准时间…")
         res = songs_mod.align_selected_cues_with_song(
             cues, ids, song, run.cfg, orig_wav=orig_wav, vocals_wav=vocals_wav, tgt_code=primary_tgt,
         )
@@ -2354,6 +2418,7 @@ def create_app(token: str | None = None) -> FastAPI:
         saved_tr_count = 0
 
         if translate_missing and need_tr and run.cfg.llm_mode() == "api":
+            env.op_stage(f"补齐缺失歌词译文（{len(need_tr)} 句）…")
             tr_stage = run.results.get("translate") or {}
             gl_file = load_json(run.proj / "glossary.json")
             terms = (gl_file or tr_stage.get("glossary") or {}).get("terms", [])

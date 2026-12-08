@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..core import usage as usage_mod
 from ..core.store import digest, load_json, save_json
-from ..env import cache_valid, check_cancel, log
+from ..env import cache_valid, check_cancel, current_op, log, op_stage
 
 
 class FatalLLMError(RuntimeError):
@@ -20,12 +20,17 @@ class FatalLLMError(RuntimeError):
 
 
 class LLM:
-    def __init__(self, cfg, vision=False, cache_dir=None, effort="", purpose="", no_cache=False):
+    def __init__(self, cfg, vision=False, cache_dir=None, effort="", purpose="", no_cache=False,
+                 timeout=None, max_retries=None):
         """effort：思考程度（请求里的 reasoning_effort，比如 low / medium / high），空 = 不设、用接口默认。
         purpose：用哪个接口（translate / organize / vision / listen），空 = 按 vision 选翻译或视觉复核的接口。
-        no_cache：为 True 时不读取已有缓存（仍记录用量，用于审校页主动重译）。"""
+        no_cache：为 True 时不读取已有缓存（仍记录用量，用于审校页主动重译）。
+        timeout / max_retries：可选覆盖配置里的单次超时和重试次数（交互式单条操作可设更短，避免久等）。"""
         c = cfg.llm
         self.c = c
+        in_op = current_op() is not None
+        self.timeout = float((min(float(c.timeout), 90.0) if in_op else c.timeout) if timeout is None else timeout)
+        self.max_retries = int((min(int(c.max_retries), 1) if in_op else c.max_retries) if max_retries is None else max_retries)
         self.effort = (effort or "").strip()
         self.purpose = purpose or ("vision" if vision else "translate")
         self.no_cache = bool(no_cache)
@@ -40,7 +45,8 @@ class LLM:
 
             if not ep["key"] or not self.model or not ep["base_url"]:
                 raise RuntimeError("没有配置大模型接口：请在「设置」里添加接口并设置 API Key（或在配置的 [llm] 里填 base_url / model）")
-            self.client = OpenAI(base_url=ep["base_url"], api_key=ep["key"], timeout=c.timeout)
+            # 关闭 OpenAI SDK 内部默认重试（max_retries=2），由外层循环统一控时、检查取消并回报进度
+            self.client = OpenAI(base_url=ep["base_url"], api_key=ep["key"], timeout=self.timeout, max_retries=0)
         elif self.kind in ("agy", "codex"):
             if not self.model:
                 raise RuntimeError(f"本机 CLI（{self.kind}）没有配置模型名：请在「设置」里选择或填写模型")
@@ -100,8 +106,12 @@ class LLM:
         messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         last_err = None
         json_mode = self.c.json_mode
-        for attempt in range(int(self.c.max_retries) + 1):
+        for attempt in range(self.max_retries + 1):
             check_cancel()  # 翻译 / 复核分很多次请求：每次请求前检查停止按钮
+            if attempt == 0:
+                op_stage(f"等待模型回复（{self.model}）…")
+            else:
+                op_stage(f"第 {attempt + 1} 次尝试请求模型（{self.model}）…")
             try:
                 kw = {"model": self.model, "messages": messages, "temperature": self.c.temperature}
                 if json_mode:
@@ -130,26 +140,31 @@ class LLM:
                     err = FatalLLMError(f"大模型接口报错（{status}）：{msg[:300]}")
                     err.status = status
                     raise err from e
-                if attempt == int(self.c.max_retries):
+                if attempt == self.max_retries:
                     break
                 wait = min(60, 3 * 2 ** attempt)
                 log(f"  接口调用失败（{msg[:200]}），{wait}s 后重试")
+                op_stage(f"接口暂时失败，{wait} 秒后重试（第 {attempt + 2}/{self.max_retries + 1} 次）…")
                 for _ in range(wait * 4):
                     check_cancel()
                     time.sleep(0.25)
-        raise RuntimeError(f"大模型接口多次失败：{last_err}")
+        raise RuntimeError(f"大模型接口多次失败（{self.model}）：{last_err}")
 
     def _call_cli(self, system, user, images, audio=None):
         from ..env import Cancelled
         from . import cli_backend
 
         last_err = None
-        for attempt in range(int(self.c.max_retries) + 1):
+        for attempt in range(self.max_retries + 1):
             check_cancel()
+            if attempt == 0:
+                op_stage(f"等待本机 CLI 回复（{self.model}）…")
+            else:
+                op_stage(f"第 {attempt + 1} 次尝试本机 CLI（{self.model}）…")
             try:
                 text, usage = cli_backend.call_cli(
                     self.kind, self.command, self.model, system, user,
-                    images=images, audio=audio, effort=self.effort, timeout=self.c.timeout,
+                    images=images, audio=audio, effort=self.effort, timeout=self.timeout,
                 )
                 self.usage = usage
                 return parse_json(text or "")
@@ -165,14 +180,15 @@ class LLM:
             except Exception as e:
                 last_err = e
                 msg = str(e)
-                if attempt == int(self.c.max_retries):
+                if attempt == self.max_retries:
                     break
                 wait = min(60, 3 * 2 ** attempt)
                 log(f"  本机 CLI（{self.kind}）调用失败（{msg[:200]}），{wait}s 后重试")
+                op_stage(f"本机 CLI 暂时失败，{wait} 秒后重试（第 {attempt + 2}/{self.max_retries + 1} 次）…")
                 for _ in range(wait * 4):
                     check_cancel()
                     time.sleep(0.25)
-        raise RuntimeError(f"本机 CLI（{self.kind}）多次失败：{last_err}")
+        raise RuntimeError(f"本机 CLI（{self.kind} / {self.model}）多次失败：{last_err}")
 
 
 def parse_json(text):

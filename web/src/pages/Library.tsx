@@ -1,6 +1,6 @@
 // 库：按作品分组列出各集。点作品进作品页（各集、默认设置、术语）；点一集打开它。拖进视频新建项目。
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isCancelledError } from "../api";
 import { SetupWizard } from "../components/SetupWizard";
 import { useStore } from "../store";
 import type { ProjectEntry, ProjectSummary, SeriesInfo, TauriGlobal } from "../types";
@@ -16,12 +16,14 @@ export function useOpenVideo(onOpened: () => void) {
   const [busy, setBusy] = useState(false);
   const [wizard, setWizard] = useState<{ sum: ProjectSummary; series: string } | null>(null);
   const open = async (path: string, series = "") => {
+    const clean = path.trim().replace(/^"|"$/g, "");
+    const fname = clean.split(/[\\/]/).pop() || clean;
     setBusy(true);
     try {
-      const sum = await api.open(path.trim().replace(/^"|"$/g, ""));
+      const sum = await s.runOp(`打开项目：${fname}`, (op) => api.open(clean, op), { detail: "读取媒体文件信息…" });
       if (sum.configured === false) setWizard({ sum, series });
       else { s.open(sum.id); onOpened(); }
-    } catch (e) { s.setError((e as Error).message); } finally { setBusy(false); }
+    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); } finally { setBusy(false); }
   };
   const pick = async (series = "") => {
     if (tauri) {

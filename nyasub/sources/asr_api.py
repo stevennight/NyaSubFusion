@@ -151,7 +151,7 @@ def _encode(wav, a, b, out, fallback="flac"):
     for f, args in (("mp3", ["-c:a", "libmp3lame", "-b:a", "64k"]), (fallback, [])):
         path = Path(out).with_suffix("." + f)
         r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(wav),
-                            "-ac", "1", "-ar", "16000", *args, str(path)], capture_output=True)
+                            "-ac", "1", "-ar", "16000", *args, str(path)], capture_output=True, timeout=30)
         if r.returncode == 0:
             return path, f
     raise AsrApiError(f"切音频失败：{r.stderr.decode(errors='replace')[-300:]}")

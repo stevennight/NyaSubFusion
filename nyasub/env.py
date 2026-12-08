@@ -1,4 +1,5 @@
 """运行环境：控制台 UTF-8、CUDA DLL 路径、日志、用户数据目录。"""
+import contextvars
 import glob
 import os
 import sys
@@ -241,6 +242,35 @@ class Cancelled(Exception):
 
 
 _local = threading.local()
+_op_ctx: contextvars.ContextVar[dict | None] = contextvars.ContextVar("nyasub_op", default=None)
+
+
+def push_op(op_id: str, cancel: threading.Event | None = None, pid: str | None = None):
+    """在当前请求上下文里绑定一个交互任务（跨 async middleware → 线程池自动透传）。返回 reset token。"""
+    return _op_ctx.set({"id": op_id, "cancel": cancel, "pid": pid})
+
+
+def pop_op(token):
+    _op_ctx.reset(token)
+
+
+def current_op() -> dict | None:
+    return _op_ctx.get()
+
+
+def op_stage(detail: str, done: float | None = None, total: float | None = None):
+    """向界面推送交互式耗时请求的当前阶段（仅当请求绑定了 op_id 时生效）。"""
+    op = _op_ctx.get()
+    if not op:
+        return
+    ev: dict = {"type": "op", "id": op["id"], "detail": detail}
+    if op.get("pid"):
+        ev["pid"] = op["pid"]
+    if done is not None:
+        ev["done"] = round(float(done), 1)
+    if total is not None:
+        ev["total"] = round(float(total), 1)
+    emit(ev)
 
 
 def set_cancel(event):
@@ -250,7 +280,11 @@ def set_cancel(event):
 
 def cancel_event():
     """当前线程的取消标志（交给工作线程用：在工作线程里 set_cancel(它)，check_cancel 就也能停下）。"""
-    return getattr(_local, "cancel", None)
+    ev = getattr(_local, "cancel", None)
+    if ev is not None:
+        return ev
+    op = _op_ctx.get()
+    return op.get("cancel") if op else None
 
 
 def set_fresh(on):
@@ -279,7 +313,7 @@ def cache_valid(path) -> bool:
 
 
 def check_cancel():
-    """长循环里调用：当前线程的取消标志已设置就抛 Cancelled。语音识别每段、画面字每帧、大模型每次请求前都会检查。"""
-    ev = getattr(_local, "cancel", None)
+    """长循环里调用：当前线程或交互任务的取消标志已设置就抛 Cancelled。语音识别每段、画面字每帧、大模型每次请求前都会检查。"""
+    ev = cancel_event()
     if ev is not None and ev.is_set():
         raise Cancelled()

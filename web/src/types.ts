@@ -174,8 +174,14 @@ export type Cfg = Record<string, any>;
 export interface LiveEvent {
   type: string; name?: string; status?: string; msg?: string; seconds?: number; error?: string; t?: number; job?: Job | null;
   stage?: string; done?: number; total?: number; label?: string;   // type = "progress"：某一步的进度；type = "log"：stage 是写日志的步骤
+  id?: string; detail?: string; pid?: string;   // type = "op"：交互式耗时请求的实时阶段
   stages?: string[];   // type = "round"：这一轮运行会经过的步骤
   queued?: Queued | null;   // type = "queued"：这一集在任务队列里排在第几（null = 不排了：开始跑了或者取消了）
+}
+export interface OpRequestOpts { opId?: string; signal?: AbortSignal }
+export interface OpItem {
+  id: string; label: string; detail: string; startedAt: number;
+  done?: number; total?: number; cancelable: boolean; cancelling?: boolean;
 }
 /** 还在任务队列里排队的那一项：ahead 前面还有几项（正在跑的也算） */
 export interface Queued { item: string; kind: QueueKind; ahead: number }

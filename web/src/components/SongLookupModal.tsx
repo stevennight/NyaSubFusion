@@ -1,7 +1,7 @@
 // 统一搜歌与歌词结构化组件（作品歌曲库 / AI 联网建档 / 审校页对齐歌曲 三处共用）
 // 交互严格遵守：LRCLIB 阶梯 -> 模型标准名回查 -> 全文模糊搜索（强制列候选让用户选 + 支持二次改词搜，禁止盲用）-> 显式进入阶段 4（联网查词 / 粘贴 AI 结构化）
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isCancelledError } from "../api";
 import { useStore } from "../store";
 import type { Provider, SongCandidate, SongItem, SongLine, SongLookupResult } from "../types";
 import { Modal } from "./Modal";
@@ -111,10 +111,15 @@ export function SongLookupPanel({
     setBusy(true);
     setDraft(null);
     try {
-      const res = await api.lookupSongs(
-        q
-          ? { custom_query: q, series: seriesName, provider: provider || undefined }
-          : { title: title.trim(), artist: artist.trim(), series: seriesName, provider: provider || undefined },
+      const res = await s.runOp(
+        `查找歌词：${q || title.trim()}`,
+        (op) => api.lookupSongs(
+          q
+            ? { custom_query: q, series: seriesName, provider: provider || undefined }
+            : { title: title.trim(), artist: artist.trim(), series: seriesName, provider: provider || undefined },
+          op,
+        ),
+        { detail: "检索歌词库与候选…" },
       );
       setLookup(res);
       setCustomQuery(q || res.canonical?.title || `${title.trim()} ${artist.trim()}`.trim());
@@ -122,7 +127,7 @@ export function SongLookupPanel({
         setShowStage4(true);
       }
     } catch (e) {
-      s.setError((e as Error).message);
+      if (!isCancelledError(e)) s.setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -156,9 +161,13 @@ export function SongLookupPanel({
     if (!t) return;
     setBusy(true);
     try {
-      const res = await api.fallbackSong({
-        mode: "online", title: t, artist: a, series: seriesName, provider: provider || undefined,
-      });
+      const res = await s.runOp(
+        `联网查歌词：《${t}》`,
+        (op) => api.fallbackSong({
+          mode: "online", title: t, artist: a, series: seriesName, provider: provider || undefined,
+        }, op),
+        { detail: "请求接口联网检索官方歌词…" },
+      );
       const item: SongItem = { ...res.song, role };
       setTitle(item.title);
       setArtist(item.artist || "");
@@ -167,7 +176,7 @@ export function SongLookupPanel({
       setShowStage4(false);
       s.toast(`已通过联网查到《${item.title}》（${item.lines.length} 句），请预览确认`);
     } catch (e) {
-      s.setError((e as Error).message);
+      if (!isCancelledError(e)) s.setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -177,15 +186,19 @@ export function SongLookupPanel({
     if (!pasteText.trim()) return;
     setBusy(true);
     try {
-      const res = await api.fallbackSong({
-        mode: "structure",
-        title: title.trim(),
-        artist: artist.trim(),
-        series: seriesName,
-        provider: provider || undefined,
-        raw_text: pasteText,
-        use_llm: useAiStructure,
-      });
+      const res = await s.runOp(
+        "结构化歌词文本",
+        (op) => api.fallbackSong({
+          mode: "structure",
+          title: title.trim(),
+          artist: artist.trim(),
+          series: seriesName,
+          provider: provider || undefined,
+          raw_text: pasteText,
+          use_llm: useAiStructure,
+        }, op),
+        { detail: useAiStructure ? "请大模型整理歌词与译文…" : "解析粘贴文本…" },
+      );
       const item: SongItem = { ...res.song, title: res.song.title || title.trim(), artist: res.song.artist || artist.trim(), role };
       if (item.title) setTitle(item.title);
       if (item.artist) setArtist(item.artist);
@@ -194,7 +207,7 @@ export function SongLookupPanel({
       setShowStage4(false);
       s.toast(`已结构化 ${item.lines.length} 句歌词，请预览确认`);
     } catch (e) {
-      s.setError((e as Error).message);
+      if (!isCancelledError(e)) s.setError((e as Error).message);
     } finally {
       setBusy(false);
     }

@@ -1,6 +1,6 @@
 // 资料：给大模型和注音用的背景资料——节目说明、本集概要、术语表、读音词典。改了自动保存。
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isCancelledError } from "../api";
 import { Modal } from "../components/Modal";
 import { SongLookupModal } from "../components/SongLookupModal";
 import { SaveChip, useDoc, useDraft, useRemote, type SaveState } from "../doc";
@@ -166,12 +166,15 @@ function ResearchBar({ episode, seriesName, pid, defaultQuery, onApply }: {
     setBusy(true);
     try {
       const body = { query, ...(usePasted ? { pasted_text: pasted } : {}), ...(provider ? { provider } : {}), online_fallback: onlineFallback };
-      const res = episode && pid
-        ? await api.researchProject(pid, body)
-        : await api.researchSeries(seriesName, body);
+      const label = usePasted ? "AI 整理粘贴资料" : `联网检索资料：${query}`;
+      const res = await s.runOp(
+        label,
+        (op) => (episode && pid ? api.researchProject(pid, body, op) : api.researchSeries(seriesName, body, op)),
+        { detail: usePasted ? "请求大模型整理人物卡与简介…" : "检索百科与官方资料…" },
+      );
       setDraft(res);
       if (!res.context && !res.terms?.length) s.toast("未检索到资料，可尝试勾选联网补缺或粘贴文本由 AI 整理");
-    } catch (e) { s.setError((e as Error).message); }
+    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); }
     finally { setBusy(false); }
   };
 

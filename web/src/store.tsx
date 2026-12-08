@@ -1,7 +1,7 @@
 // 全局状态：当前项目、数据、配置、运行中的实时事件。
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, subscribe } from "./api";
-import type { Cfg, ConfigState, CuePatch, LangInfo, LiveEvent, LogLine, PlanItem, Progress, ProjectData, ProjectSummary, Queued, StageStatus } from "./types";
+import { api, isCancelledError, subscribe } from "./api";
+import type { Cfg, ConfigState, CuePatch, LangInfo, LiveEvent, LogLine, OpItem, OpRequestOpts, PlanItem, Progress, ProjectData, ProjectSummary, Queued, StageStatus } from "./types";
 
 interface Store {
   pid: string | null;
@@ -34,6 +34,9 @@ interface Store {
   toast: (msg: string, action?: ToastAction) => void;   // action：提示里带一个按钮（比如撤销后的“重做”）
   toastMsg: string | null;
   toastAction: ToastAction | null;
+  ops: OpItem[];                // 进行中的交互式耗时操作（新建、重译、重听、统一译法、查资料等）
+  runOp: <T>(label: string, fn: (op: OpRequestOpts) => Promise<T>, opts?: { detail?: string; cancelable?: boolean; silentCancel?: boolean }) => Promise<T>;
+  cancelOp: (id: string) => void;
   runOpts: RunOpts;             // 下次运行的选项（运行条和处理页的“下次重做这一步”共用）
   setRunOpts: (f: (o: RunOpts) => RunOpts) => void;
 }
@@ -69,6 +72,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [toastMsg, setToast] = useState<string | null>(null);
   const [toastAction, setToastAction] = useState<ToastAction | null>(null);
+  const [ops, setOps] = useState<OpItem[]>([]);
+  const opCtrls = useRef<Map<string, AbortController>>(new Map());
+  const opSeq = useRef(0);
   const [runOpts, setRunOptsRaw] = useState<RunOpts>(RUN_DEFAULT);
   const setRunOpts = useCallback((f: (o: RunOpts) => RunOpts) => setRunOptsRaw(f), []);
   const toastTimer = useRef(0);
@@ -138,6 +144,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => { api.langs().then(setLangs).catch(() => {}); }, []);
   useEffect(() => { api.health().then((r) => setAppVersion(r.version)).catch(() => {}); }, []);
+  useEffect(() => {
+    return subscribe("_ops", (e: LiveEvent) => {
+      if (e.type !== "op" || !e.id) return;
+      setOps((cur) => cur.map((o) => (o.id === e.id ? {
+        ...o,
+        detail: e.detail ?? o.detail,
+        done: e.done !== undefined ? e.done : o.done,
+        total: e.total !== undefined ? e.total : o.total,
+      } : o)));
+    });
+  }, []);
   useEffect(() => { reload(); }, [reload, tick]);
   // 还在后台检查有没有广播字幕：过一会儿再问一次
   useEffect(() => {
@@ -249,10 +266,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try { await api.cancel(pid); toast(waiting ? "已取消排队" : "正在取消…"); } catch (e) { setError(String((e as Error).message)); }
   }, [pid, toast, queued, running]);
 
+  const cancelOp = useCallback((id: string) => {
+    setOps((cur) => cur.map((o) => (o.id === id ? { ...o, cancelling: true, detail: "正在取消…" } : o)));
+    api.cancelOp(id).catch(() => {});
+    opCtrls.current.get(id)?.abort();
+  }, []);
+
+  const runOp = useCallback(async <T,>(
+    label: string,
+    fn: (op: OpRequestOpts) => Promise<T>,
+    opts?: { detail?: string; cancelable?: boolean; silentCancel?: boolean },
+  ): Promise<T> => {
+    const id = `op_${Date.now().toString(36)}_${++opSeq.current}`;
+    const ctrl = new AbortController();
+    opCtrls.current.set(id, ctrl);
+    setOps((cur) => [...cur, {
+      id, label, detail: opts?.detail ?? "处理中…", startedAt: Date.now(), cancelable: opts?.cancelable !== false,
+    }]);
+    try {
+      return await fn({ opId: id, signal: ctrl.signal });
+    } catch (e) {
+      if (isCancelledError(e) && !opts?.silentCancel) toast(`已取消：${label}`);
+      throw e;
+    } finally {
+      opCtrls.current.delete(id);
+      setOps((cur) => cur.filter((o) => o.id !== id));
+    }
+  }, [toast]);
+
   const value = useMemo<Store>(() => ({
     pid, summary, data, config, langs, logs, stageProg, live, liveSec, running, queued, progress, version, appVersion, error,
-    open, reload, applyEdit, setConfig, syncConfig, refreshSummary, run, exportVideo, cancel, bump, setError, toast, toastMsg, toastAction, runOpts, setRunOpts,
-  }), [pid, summary, data, config, langs, logs, stageProg, live, liveSec, running, queued, progress, version, appVersion, error, open, reload, applyEdit, setConfig, run, exportVideo, cancel, bump, toast, toastMsg, toastAction, runOpts, setRunOpts]);
+    open, reload, applyEdit, setConfig, syncConfig, refreshSummary, run, exportVideo, cancel, bump, setError, toast, toastMsg, toastAction, ops, runOp, cancelOp, runOpts, setRunOpts,
+  }), [pid, summary, data, config, langs, logs, stageProg, live, liveSec, running, queued, progress, version, appVersion, error, open, reload, applyEdit, setConfig, run, exportVideo, cancel, bump, toast, toastMsg, toastAction, ops, runOp, cancelOp, runOpts, setRunOpts]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 

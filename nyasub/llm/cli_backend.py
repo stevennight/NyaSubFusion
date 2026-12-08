@@ -9,6 +9,7 @@
 import atexit
 import base64
 import collections
+import contextlib
 import json
 import os
 import queue
@@ -22,7 +23,7 @@ import time
 from pathlib import Path
 
 from .. import __version__
-from ..env import Cancelled, check_cancel
+from ..env import Cancelled, check_cancel, op_stage
 
 _NO_TOOLS_GUARD = (
     "你现在作为纯 JSON 文本处理引擎运行。"
@@ -347,6 +348,18 @@ class _BaseWorker:
             if on_msg:
                 on_msg(msg)
 
+    @contextlib.contextmanager
+    def _locked(self):
+        """可取消的加锁：若上一个 CLI 请求仍占用进程，边等边响应取消并提示前端。"""
+        if not self.lock.acquire(blocking=False):
+            op_stage(f"排队等待上一个本机 CLI（{self.kind}）请求完成…")
+            while not self.lock.acquire(timeout=0.25):
+                check_cancel()
+        try:
+            yield
+        finally:
+            self.lock.release()
+
     def close(self):
         proc, self.proc = self.proc, None
         _kill_proc(proc)
@@ -396,7 +409,7 @@ class AgyAcpWorker(_BaseWorker):
         return model
 
     def list_models(self) -> list[dict]:
-        with self.lock:
+        with self._locked():
             self._ensure_started()
             assert self._cwd is not None
             new_res = self._rpc("session/new", {"cwd": self._cwd, "mcpServers": []}, timeout=30.0)
@@ -431,7 +444,7 @@ class AgyAcpWorker(_BaseWorker):
             return out
 
     def call(self, model: str, system: str, user: str, images=None, audio=None, effort: str = "", timeout: float = 180.0, allow_web: bool = False):
-        with self.lock:
+        with self._locked():
             self._ensure_started()
             assert self._cwd is not None
             staged_name = ""
@@ -602,7 +615,7 @@ class CodexAppServerWorker(_BaseWorker):
         self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
     def list_models(self) -> list[dict]:
-        with self.lock:
+        with self._locked():
             self._ensure_started()
             res = self._rpc("model/list", {}, timeout=20.0)
             if "error" in res:
@@ -624,7 +637,7 @@ class CodexAppServerWorker(_BaseWorker):
     def call(self, model: str, system: str, user: str, images=None, audio=None, effort: str = "", timeout: float = 180.0, allow_web: bool = False):
         if audio:
             raise _fatal("Codex CLI 不支持音频输入，请选择 OpenAI 兼容接口或 Antigravity CLI", status=415)
-        with self.lock:
+        with self._locked():
             self._ensure_started()
             assert self._cwd is not None
             guard = _WEB_RESEARCH_GUARD if allow_web else _NO_TOOLS_GUARD

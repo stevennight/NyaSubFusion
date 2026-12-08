@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { EpisodeShell, type EpTab } from "./components/EpisodeShell";
+import { OpsPanel } from "./components/OpsPanel";
 import { PageGuard } from "./components/PageGuard";
 import { TemplateEditor, type TplTarget } from "./components/TemplateEditor";
 import { WindowControls, dragWindow, isMacDesktop } from "./components/WindowControls";
@@ -9,6 +10,7 @@ import { SeriesPage, type SeriesTab } from "./pages/Series";
 import { SettingsPage } from "./pages/Settings";
 import { useUndoKeys } from "./doc";
 import { useStore } from "./store";
+import { STAGE_LBL } from "./util";
 
 // 左栏只放应用级的：库 · 任务 · 设置。打开一集以后，这一集的工作在页内标签里切换（处理 · 审校 · 输出 · 资料）。
 type View = "library" | "queue" | "settings" | "ep" | "tpl" | "series";
@@ -53,6 +55,14 @@ export default function App() {
   const openSeries = (name: string, t: SeriesTab = "eps") => { setSeriesName(name); setSeriesTab(t); setView("series"); };
 
   const series = s.config?.effective?.project?.series as string | undefined;
+  const runStage = Object.entries(s.live).find(([, st]) => st === "running")?.[0];
+  const runProg = (runStage && s.stageProg[runStage]) || s.progress;
+  const runPct = runProg && runProg.total > 0 ? Math.round((runProg.done / runProg.total) * 100) : null;
+  const runText = runStage
+    ? `${STAGE_LBL[runStage] ?? runStage}${runPct !== null ? ` ${runPct}%` : "中…"}`
+    : runProg?.label
+      ? `${runProg.label}${runPct !== null ? ` ${runPct}%` : ""}`
+      : "运行中";
   return (
     <div className={`app${isMacDesktop() ? " mac-desktop" : ""}`}>
       <header className="top" onMouseDown={dragWindow}>
@@ -78,7 +88,7 @@ export default function App() {
           ) : null}
         </div>
         <div className="sp" />
-        {s.running && <span className="chip acc" style={{ cursor: "pointer" }} onClick={() => setView("ep")}>● 运行中</span>}
+        {s.running && <span className="chip acc" style={{ cursor: "pointer" }} title="点击查看当前运行进度" onClick={() => setView("ep")}>● {runText}</span>}
         <WindowControls />
       </header>
       <nav className="nav">
@@ -93,7 +103,6 @@ export default function App() {
         </button>
       </nav>
       <main className={`main${view === "ep" ? " ep-main" : ""}`}>
-        {s.error && <div className="errbar">⚠ {s.error}<span className="sp" /><button className="btn sm ghost" onClick={() => s.setError(null)}>关闭</button></div>}
         <PageGuard key={view === "ep" ? `ep:${s.pid ?? ""}` : view === "tpl" ? `tpl:${tpl?.target.kind}:${tpl?.target.id}` : view === "series" ? `series:${seriesName}` : view}
                    onBack={() => setView("library")}>
           {view === "library" && <LibraryPage onOpened={() => openEp("process")} onSeries={(n) => openSeries(n)} onQueue={() => { setQueueAdd(true); setView("queue"); }} />}
@@ -105,6 +114,13 @@ export default function App() {
           {view === "queue" && <QueuePage onOpenProject={() => openEp("process")} addOpen={queueAdd} onAddClosed={() => setQueueAdd(false)} />}
         </PageGuard>
       </main>
+      {s.error && (
+        <div className="errbar floating" role="alert">
+          <span className="errbar-msg">⚠ {s.error}</span>
+          <button className="btn sm ghost" onClick={() => s.setError(null)}>关闭</button>
+        </div>
+      )}
+      <OpsPanel />
       {s.toastMsg && (
         <div className="toast">{s.toastMsg}
           {s.toastAction && <button className="btn sm" style={{ marginLeft: 12 }} onClick={() => s.toastAction!.run()}>{s.toastAction.label}</button>}
